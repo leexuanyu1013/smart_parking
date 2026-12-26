@@ -1,0 +1,257 @@
+# Smart IoT Parking Occupancy and Management System
+
+A four-bay smart parking project built around a Python/Flask web application, SQLite session storage, Random Forest occupancy forecasting, and an ESP32-based hardware interface. The repository also includes scripts for generating and comparing AI models.
+
+> **Project status:** **Project status:** This README documents the original application baseline at commit `ac975814cc6630d05f7e8795e8173735f8e6e621`, together with the documentation, dependency, and automated testing additions made during Phase 2. Hardware firmware is maintained separately by a teammate and is not currently included in this repository. Verify the local configuration before connecting physical hardware or exposing the application to a network.
+
+## Features represented in the repository
+
+- Four parking-bay occupancy state in the application.
+- Driver-facing and administrator-facing web interfaces (the tracked HTML template currently includes `templates/admin_dashboard.html`; other pages may be rendered from Python strings).
+- Flask routes and application logic in `parking_system.py`.
+- Waitress entry point in `serve_waitress.py`.
+- SQLite storage for parking sessions and AI prediction records. The database file is created locally at runtime and is intentionally not tracked.
+- Vehicle identifiers such as `CAR001`–`CAR004` represented by QR codes in the demonstration workflow. The QR code identifies the vehicle; it is not a session-specific payment token.
+- Optional serial communication with an ESP32.
+- Blynk integration through an environment-provided token.
+- A 30-minute occupancy forecast using a Random Forest regressor and classifier.
+
+Some functions depend on local configuration, a running ESP32, Blynk setup, or external tunnel software. The presence of source code does not mean those integrations have been verified on every machine.
+
+## Repository structure
+
+```text
+smart_parking/
+├── parking_system.py
+├── serve_waitress.py
+├── train_ai.py
+├── generate_synthetic_train_ai.py
+├── compare_parking_ai_models.py
+├── parking_model.pkl
+├── parking_model_synthetic.pkl
+├── dataset.csv
+├── parking_history.csv
+├── generate_cert.py
+├── templates/
+│   └── admin_dashboard.html
+├── requirements.txt
+├── tests/
+│   ├── test_baseline.py
+│   └── test_parking_workflow.py
+└── README.md
+```
+The `tests/` directory contains the automated baseline and parking transaction workflow tests added during Phase 2. The `firmware/` directory is a planned location for the teammate-maintained ESP32 `.ino` file and is not currently included. The synthetic four-bay dataset is generated locally by `generate_synthetic_train_ai.py` and is not part of the original tracked repository.
+
+Local databases, certificates/private keys, virtual environments, startup scripts, and backup copies are excluded by `.gitignore`.
+
+## Software requirements
+
+- Windows 10/11 (commands below use PowerShell)
+- Python 3.12 recommended for the currently tested environment
+- Git
+- The Python packages listed in `requirements.txt`
+- Optional for hardware operation: ESP32 firmware, USB serial connection, and the matching hardware/sensor setup
+- Optional for remote demonstration: Cloudflare Tunnel or another correctly configured reverse proxy
+
+The current tested environment used Python `3.12.10` and the pinned package versions in `requirements.txt`. Both saved model bundles were successfully loaded and produced predictions with scikit-learn `1.10.0` in that environment. This is a compatibility check, not a real-world model-accuracy validation.
+
+## Installation (Windows PowerShell)
+
+Clone the repository and enter its directory:
+
+```powershell
+git clone https://github.com/leexuanyu1013/smart_parking.git
+cd smart_parking
+```
+
+Create and activate a virtual environment:
+
+```powershell
+py -3.12 -m venv venv
+.\venv\Scripts\Activate.ps1
+```
+
+Install the pinned dependencies:
+
+```powershell
+python -m pip install --upgrade pip
+python -m pip install -r .\requirements.txt
+python -m pip check
+```
+
+If PowerShell blocks activation, you can call the virtual-environment interpreter directly without activating it:
+
+```powershell
+.\venv\Scripts\python.exe -m pip install -r .\requirements.txt
+```
+
+## Configuration and secrets
+
+Set configuration values in the process environment. Do not commit passwords, API tokens, Flask secret keys, private keys, or local `.env` files.
+
+Example for the current PowerShell session (replace the placeholders locally; do not paste real values into source code or issue reports):
+
+```powershell
+$env:ADMIN_PASSWORD = "<set-a-strong-admin-password>"
+$env:FLASK_SECRET_KEY = "<set-a-long-random-secret>"
+$env:BLYNK_TOKEN = "<set-your-blynk-device-token>"
+```
+
+`FLASK_SECRET_KEY` should be a long, unpredictable value and must remain stable across restarts when persistent browser sessions are required. Rotate any token or credential that may have been exposed. The repository's `.gitignore` excludes local `start.ps1`, `.env` files, certificate files, private keys, and SQLite database files; still check that secrets have never been committed before publishing changes.
+
+### Important application settings
+
+The baseline source defines these defaults in `parking_system.py`:
+
+- `USE_SERIAL = False`: software/simulation mode by default.
+- `SERIAL_PORT = "COM4"`: change to the actual ESP32 COM port when enabling serial mode.
+- `BAUD_RATE = 115200`.
+- `FLASK_HOST = "127.0.0.1"`: local-machine binding by default.
+- `DEMO_TIME_SCALE = True`: accelerated demonstration billing; 10 real seconds represent 60 demo minutes (one billed hour).
+- `RATE_PER_HOUR = 2.00`.
+
+These are source-level settings, not all environment variables. Review the current application code before changing them. Do not expose the development server to a LAN or the public internet without reviewing authentication, CSRF protection, proxy configuration, and all public API/gate routes.
+
+## Run the application
+
+From the project root, with the virtual environment installed and required environment variables set:
+
+```powershell
+.\venv\Scripts\python.exe .\serve_waitress.py
+```
+
+The baseline `serve_waitress.py` reads:
+
+- `HOST` (defaults to `parking_system.FLASK_HOST`, which is `127.0.0.1`)
+- `PORT` (defaults to `5000`)
+- `WAITRESS_THREADS` (defaults to `8`)
+
+Open the local address printed by Waitress, normally:
+
+```text
+http://127.0.0.1:5000
+```
+
+Stop the server with `Ctrl+C`.
+
+The local `start.ps1` used during development is intentionally ignored by Git because it may contain local settings. It is not part of a fresh clone; use the direct command above or create a secure local startup script that reads secrets from environment variables.
+
+## AI models and training
+
+The application loads the primary model from `parking_model.pkl`. The Stage-2 bundle contains a regressor and classifier, uses five input features, and forecasts 30 minutes ahead:
+
+1. `occ_rate_now`
+2. `occ_change_30m`
+3. `hour_of_day`
+4. `day_of_week`
+5. `is_weekend`
+
+The classifier estimates the probability that occupancy reaches the configured 80% full threshold. The regressor predicts an occupancy change, which is combined with current occupancy and bounded to the valid range.
+
+### Primary model
+
+`train_ai.py` reads `dataset.csv` and writes `parking_model.pkl`:
+
+```powershell
+.\venv\Scripts\python.exe .\train_ai.py
+```
+
+Training requires the dataset columns `SystemCodeNumber`, `Capacity`, `Occupancy`, and `LastUpdated`. The script uses a chronological train/test split and requires both classes in the training and test partitions. Training overwrites the primary model file, so back it up before intentionally retraining.
+
+### Synthetic four-bay model
+
+`generate_synthetic_train_ai.py` creates `synthetic_parking_4bay.csv` and writes the separate `parking_model_synthetic.pkl` file:
+
+```powershell
+.\venv\Scripts\python.exe .\generate_synthetic_train_ai.py
+```
+
+**Synthetic data is simulated, not measured from a real parking site.** Metrics from this model describe its synthetic test data only and must not be presented as real-world performance. This script writes a separate model file and does not overwrite `parking_model.pkl`.
+
+### Compare models
+
+```powershell
+.\venv\Scripts\python.exe .\compare_parking_ai_models.py
+```
+
+The comparison evaluates both models on the same chronological test rows from `synthetic_parking_4bay.csv`. The test set is synthetic, so the results are not real-world validation.
+
+Do not retrain or replace the supplied model files unless you intend to regenerate and validate them. Keep a backup of the existing models before training.
+
+## ESP32 and hardware integration
+
+The ESP32 firmware is developed separately by a teammate and is expected to be supplied as an `.ino` file. It is **not currently included** in this repository. Once the team agrees that the firmware is ready to share, add it under the planned `firmware/` directory and document its board target, pin assignments, serial message format, and build/upload instructions.
+
+The Python application currently has serial mode disabled by default. Before setting `USE_SERIAL = True`:
+
+1. Obtain the matching firmware source and confirm the exact pin assignments and protocol with its author.
+2. Confirm the correct COM port in Windows Device Manager.
+3. Confirm the baud rate and message format match the Python parser.
+4. Test sensors and gate outputs safely with the physical mechanism secured.
+5. Keep software simulation available for testing without hardware.
+
+Do not assume that firmware pin mappings or electrical behavior are defined by this Python repository alone.
+
+## Blynk integration
+
+The application reads its Blynk device token from the `BLYNK_TOKEN` environment variable. Configure the Blynk template, datastreams, device, and firmware consistently with the application. Keep the token private. If the ESP32 firmware also connects to Blynk, coordinate token ownership and connection responsibilities so two clients do not unintentionally use the same device token at the same time.
+
+## Database and local files
+
+The application creates/uses `parking.db` in the project directory. SQLite database files and journal/WAL files are intentionally ignored by Git because they contain local runtime state. Back up the database before testing migrations or making schema changes. `parking_backup.db` is also a local backup name and is not tracked.
+
+Do not commit a live database containing vehicle/session information. Use synthetic or sanitized data when sharing examples.
+
+## Validation commands
+
+Compile the main Python scripts without starting the server or connecting to hardware:
+
+```powershell
+.\venv\Scripts\python.exe -m py_compile .\parking_system.py .\serve_waitress.py .\train_ai.py .\generate_synthetic_train_ai.py .\compare_parking_ai_models.py
+```
+
+Check installed dependency consistency:
+
+```powershell
+.\venv\Scripts\python.exe -m pip check
+```
+Run the automated baseline and parking transaction tests:
+
+```powershell
+.\venv\Scripts\python.exe -m unittest discover -s tests -v
+
+Load-test the two existing model bundles and perform a sample prediction using the project's five model features:
+
+```powershell
+@'
+import joblib
+import numpy as np
+
+features = np.array([[0.50, 0.05, 12.0, 2, 0]])
+for filename in ("parking_model.pkl", "parking_model_synthetic.pkl"):
+    bundle = joblib.load(filename)
+    print(filename)
+    print("regression:", bundle["regressor"].predict(features))
+    print("class probabilities:", bundle["classifier"].predict_proba(features))
+'@ | .\venv\Scripts\python.exe -
+```
+
+These checks do not replace end-to-end testing of the browser interface, database workflows, Blynk, serial communication, or physical gates. Automated application tests are planned but are not yet included in the baseline repository.
+
+## Current limitations and planned work
+
+- Expand automated test coverage to include bay assignment/release, API access control, AI feature preparation, and additional parking-session edge cases. The current Phase 2 tests cover baseline database operations and the main parking payment/exit transaction workflow.
+- Add the teammate-maintained ESP32 `.ino` firmware and a versioned hardware protocol document.
+- Document and validate the full Blynk datastream/pin mapping against the final firmware.
+- Validate AI forecasting on real observations from the target four-bay parking site before making real-world accuracy claims.
+- Review authentication, session/payment endpoints, gate-command authorization, secret management, and reverse-proxy deployment before any public deployment.
+- Improve setup documentation and add a sanitized example environment file if the required configuration variables are finalized.
+
+## Contributing and safe changes
+
+- Work on a feature branch rather than directly on the baseline branch.
+- Do not commit credentials, private keys, live databases, local backups, or personal parking records.
+- Back up model and database files before training or schema changes.
+- Keep the primary and synthetic model files separate.
+- Clearly label simulated datasets and metrics.
+- Test software simulation before connecting physical hardware.
