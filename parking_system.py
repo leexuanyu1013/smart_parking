@@ -1,4 +1,3 @@
-//gygygygyg
 import math
 import os
 import hmac
