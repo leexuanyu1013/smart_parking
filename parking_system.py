@@ -868,11 +868,11 @@ def has_open_session(conn, vehicle_id: str) -> bool:
     ).fetchone()
     return row is not None
 
-def record_entry(vehicle_id: str, bay_num: int):
+def record_entry(vehicle_id: str, bay_num: int) -> bool:
     if not vehicle_id or bay_num not in (1, 2, 3, 4):
         with lock:
             state["last_event"] = "Please enter a valid vehicle ID and bay (1-4)."
-        return
+        return False
 
     entry_ok = False
     with entry_lock:
@@ -882,10 +882,10 @@ def record_entry(vehicle_id: str, bay_num: int):
                     f"Cannot start a separate simulation entry while {state['pending_entry']['vehicle_id']} "
                     "is waiting for bay assignment. Assign or cancel that pending entry first."
                 )
-                return
+                return False
             if state["bays"][bay_num - 1] == 1:
                 state["last_event"] = f"Bay {bay_num} is already occupied."
-                return
+                return False
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         conn = get_conn()
@@ -893,7 +893,7 @@ def record_entry(vehicle_id: str, bay_num: int):
             if has_open_session(conn, vehicle_id):
                 with lock:
                     state["last_event"] = f"{vehicle_id} already has an open session."
-                return
+                return False
             cur = conn.execute(
                 """INSERT INTO parking_sessions
                    (vehicle_id, bay_number, entry_time, payment_status, session_status)
@@ -905,11 +905,11 @@ def record_entry(vehicle_id: str, bay_num: int):
         except sqlite3.IntegrityError:
             with lock:
                 state["last_event"] = f"{vehicle_id} or Bay {bay_num} already has an open session."
-            return
+            return False
         except sqlite3.Error as e:
             with lock:
                 state["last_event"] = f"Database error on entry: {e}"
-            return
+            return False
         finally:
             conn.close()
 
@@ -936,7 +936,7 @@ def record_entry(vehicle_id: str, bay_num: int):
                 conn.commit()
             finally:
                 conn.close()
-            return
+            return False
 
     if entry_ok:
         send_to_esp32(f"C:IN_OK,{vehicle_id}")
@@ -950,6 +950,8 @@ def record_entry(vehicle_id: str, bay_num: int):
                     state["gate_in"] = 0
                 sync_all_to_blynk(log_pred=False)
             threading.Thread(target=close_entry_gate, daemon=True).start()
+    return entry_ok
+
 
 def handle_hardware_entry_scan(vehicle_id: str) -> bool:
     if not vehicle_id:
@@ -2163,7 +2165,7 @@ HTML = """
 
   <main class="wrap">
     <section class="status-strip anim-in d1">
-      <div class="status-msg"><b>Status</b> <span id="last-event">{{ state.last_event }}</span></div>
+      <div class="status-msg"><b>Status</b> <span id="last-event">{{ state.last_event }}</span><div id="admin-action-result" role="status" aria-live="polite"></div></div>
       <div class="pill-row">
         <span id="live-pill" class="pill pill-live"><span class="pill-dot"></span>Live</span>
         {% set _r = (state.ai_risk or '')|upper %}
@@ -3236,7 +3238,8 @@ HTML = """
       const buttons = Array.from(form.querySelectorAll('button[type="submit"],input[type="submit"]'));
       const oldLabels = buttons.map(button => button.tagName === "BUTTON" ? button.textContent : button.value);
       buttons.forEach(button => { button.disabled = true; });
-      const eventEl = document.getElementById("last-event");
+      const eventEl = document.getElementById("admin-action-result");
+      if (eventEl) eventEl.textContent = "Submitting action...";
       try {
         const response = await fetch(actionUrl.href, {
           method: "POST", body: new FormData(form), credentials: "same-origin",
@@ -3247,18 +3250,21 @@ HTML = """
           window.location.assign(response.url);
           return;
         }
-        if (!response.ok) {
-          const message = (await response.text()).replace(/\\s+/g, " ").slice(0, 240);
-          if (eventEl) eventEl.textContent = "Action failed (HTTP " + response.status + "): " + message;
-          return;
-        }
         const ct = (response.headers.get("content-type") || "").toLowerCase();
         if (ct.includes("application/json")) {
           const data = await response.json();
-          adminStateEpoch += 1;
-          applyAdminPayload(data);
+          if (data.state) {
+            adminStateEpoch += 1;
+            applyAdminPayload(data);
+          }
+          if (eventEl) eventEl.textContent = (response.ok ? "Success: " : "Action rejected: ") +
+            (data.action_message || data.error || ("HTTP " + response.status));
+        } else if (!response.ok) {
+          const message = (await response.text()).replace(/\\s+/g, " ").slice(0, 240);
+          if (eventEl) eventEl.textContent = "Action failed (HTTP " + response.status + "): " + message;
         } else {
           await pollAdminStatus();
+          if (eventEl) eventEl.textContent = "Action submitted.";
         }
       } catch (error) {
         if (eventEl) eventEl.textContent = "Action request failed: " + (error && error.message ? error.message : String(error));
@@ -6446,11 +6452,17 @@ def scan_vehicle(gate):
         return ("Exit checkout failed; check the dashboard event.", 409)
     return (f"{vehicle_id} checkout prepared. Waiting for payment.", 200)
 
-def admin_action_response():
+def admin_action_response(success: bool, message: str, failure_status=409):
+    """Report this action's outcome, not a potentially unrelated shared event."""
+    status = 200 if success else failure_status
     if request.headers.get("X-Requested-With") == "XMLHttpRequest":
-        response = jsonify(build_admin_payload())
+        payload = build_admin_payload()
+        payload.update(action_success=success, action_message=message)
+        response = jsonify(payload)
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-        return response, 200
+        return response, status
+    if not success:
+        return app.response_class(message, status=status, mimetype="text/plain")
     return redirect(url_for("admin_dashboard"))
 
 
@@ -6465,8 +6477,8 @@ def sim_entry():
         with lock:
             state["last_event"] = "Simulation entry rejected: choose Bay 1 to Bay 4."
         return ("Invalid bay number. Choose 1, 2, 3, or 4.", 400)
-    record_entry(vehicle_id, bay_num)
-    return admin_action_response()
+    ok = record_entry(vehicle_id, bay_num)
+    return admin_action_response(ok, "Entry recorded." if ok else "Entry rejected: check vehicle, bay availability and pending entry.")
 
 @app.route("/sim_exit", methods=["POST"])
 @admin_required
@@ -6474,8 +6486,8 @@ def sim_exit():
     if USE_SERIAL:
         return ("Simulation exit disabled in hardware mode.", 403)
     vehicle_id = request.form.get("vehicle_id", "").strip().upper()
-    prepare_exit(vehicle_id)
-    return admin_action_response()
+    ok = prepare_exit(vehicle_id)
+    return admin_action_response(ok, "Exit checkout prepared." if ok else "Exit checkout rejected: check session and checkout availability.")
 
 @app.route("/confirm_pay", methods=["POST"])
 @admin_required
@@ -6483,8 +6495,8 @@ def confirm_pay():
     sid = parse_optional_int(request.form.get("session_id"))
     if sid is None:
         return ("Invalid session ID.", 400)
-    complete_payment(source="Flask Admin", expected_session_id=sid)
-    return admin_action_response()
+    ok = complete_payment(source="Flask Admin", expected_session_id=sid)
+    return admin_action_response(ok, "Payment confirmed; exit authorized." if ok else "Payment rejected: no matching unpaid checkout could be confirmed.")
 
 @app.route("/sim_exit_clear", methods=["POST"])
 @admin_required
@@ -6494,8 +6506,8 @@ def sim_exit_clear():
     sid = parse_optional_int(request.form.get("session_id"))
     if sid is None:
         return ("Invalid session ID.", 400)
-    finalize_exit(source="Simulation Exit Cleared", expected_session_id=sid, force_manual=True)
-    return admin_action_response()
+    ok = finalize_exit(source="Simulation Exit Cleared", expected_session_id=sid, force_manual=True)
+    return admin_action_response(ok, "Exit completed." if ok else "Exit rejected: no matching authorized exit could be completed.")
 
 @app.route("/manual_complete_exit", methods=["POST"])
 @admin_required
@@ -6506,13 +6518,13 @@ def manual_complete_exit():
     if request.form.get("confirm_override") != "1":
         with lock:
             state["last_event"] = "Manual exit override requires ticking the confirmation box."
-        return admin_action_response()
-    finalize_exit(
+        return admin_action_response(False, "Manual exit override requires confirmation.", 400)
+    ok = finalize_exit(
         source="Manual Reconciliation Override",
         expected_session_id=sid,
         force_manual=True,
     )
-    return admin_action_response()
+    return admin_action_response(ok, "Manual exit completed." if ok else "Manual exit rejected: no matching authorized exit could be completed.")
 
 @app.route("/assign_pending_bay", methods=["POST"])
 @admin_required
@@ -6525,9 +6537,10 @@ def assign_pending_bay():
         return ("Invalid bay number.", 400)
     with lock:
         pe = dict(state["pending_entry"]) if state["pending_entry"] else None
-    if pe and pe["session_id"] == sid:
-        assign_bay_to_pending_entry(sid, pe["vehicle_id"], bay_num, source="Flask Manual")
-    return admin_action_response()
+    if not pe or pe["session_id"] != sid:
+        return admin_action_response(False, "No matching pending entry.")
+    ok = assign_bay_to_pending_entry(sid, pe["vehicle_id"], bay_num, source="Flask Manual")
+    return admin_action_response(ok, "Bay assigned." if ok else "Bay assignment rejected: check bay availability and hardware state.")
 
 @app.route("/cancel_pending_entry", methods=["POST"])
 @admin_required
@@ -6535,8 +6548,8 @@ def cancel_pending_entry_route():
     sid = parse_optional_int(request.form.get("session_id"))
     if sid is None:
         return ("Invalid session ID.", 400)
-    cancel_pending_entry(source="Flask Manual Cancel", expected_session_id=sid)
-    return admin_action_response()
+    ok = cancel_pending_entry(source="Flask Manual Cancel", expected_session_id=sid)
+    return admin_action_response(ok, "Pending entry cancelled." if ok else "Cancellation rejected: no matching pending entry could be cancelled.")
 
 @app.route("/resend_exit_cmd", methods=["POST"])
 @admin_required
@@ -6544,8 +6557,8 @@ def resend_exit_cmd_route():
     sid = parse_optional_int(request.form.get("session_id"))
     if sid is None:
         return ("Invalid session ID.", 400)
-    resend_exit_command(expected_session_id=sid)
-    return admin_action_response()
+    ok = resend_exit_command(expected_session_id=sid)
+    return admin_action_response(ok, "Exit command resend requested; check controller acknowledgement." if ok else "Resend rejected: no matching authorized exit.")
 
 @app.route("/set_hour", methods=["POST"])
 @admin_required
@@ -6559,11 +6572,11 @@ def set_hour():
         except ValueError:
             with lock:
                 state["last_event"] = f"Invalid hour '{val}' ignored (must be 'live' or 0-23.9)."
-            return admin_action_response()
+            return admin_action_response(False, "Invalid hour; use live or a number from 0 to below 24.", 400)
         if not (0.0 <= parsed < 24.0):
             with lock:
                 state["last_event"] = f"Hour {parsed} out of range (must be 0-23.9)."
-            return admin_action_response()
+            return admin_action_response(False, "Hour out of range; use a number from 0 to below 24.", 400)
         new_hour = parsed
     with lock:
         state["sim_hour"] = new_hour
@@ -6574,7 +6587,7 @@ def set_hour():
             mm = int(round((new_hour - hh) * 60))
             state["last_event"] = f"AI test clock set to {hh:02d}:{mm:02d}."
     sync_all_to_blynk(wait=True, wait_timeout=2.0)
-    return admin_action_response()
+    return admin_action_response(True, "AI test clock updated.")
 
 _runtime_lock = threading.Lock()
 _runtime_started = False

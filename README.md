@@ -2,7 +2,7 @@
 
 A four-bay smart parking project built around a Python/Flask web application, SQLite session storage, Random Forest occupancy forecasting, and an ESP32-based hardware interface. The repository also includes scripts for generating and comparing AI models.
 
-> **Project status:** **Project status:** This README documents the original application baseline at commit `ac975814cc6630d05f7e8795e8173735f8e6e621`, together with the documentation, dependency, and automated testing additions made during Phase 2. Hardware firmware is maintained separately by a teammate and is not currently included in this repository. Verify the local configuration before connecting physical hardware or exposing the application to a network.
+> **Project status:** This README documents the original application baseline at commit `ac975814cc6630d05f7e8795e8173735f8e6e621`, together with the documentation, dependency, and automated testing additions made during Phases 2 and 3A–3C. Hardware firmware is maintained separately by a teammate and is not currently included in this repository. Verify the local configuration before connecting physical hardware or exposing the application to a network.
 
 ## Features represented in the repository
 
@@ -30,6 +30,7 @@ smart_parking/
 ├── parking_model.pkl
 ├── parking_model_synthetic.pkl
 ├── dataset.csv
+├── synthetic_parking_4bay.csv
 ├── parking_history.csv
 ├── generate_cert.py
 ├── templates/
@@ -37,10 +38,13 @@ smart_parking/
 ├── requirements.txt
 ├── tests/
 │   ├── test_baseline.py
-│   └── test_parking_workflow.py
+│   ├── test_parking_workflow.py
+│   ├── test_concurrency.py
+│   ├── test_recovery.py
+│   └── test_api_security.py
 └── README.md
 ```
-The `tests/` directory contains the automated baseline and parking transaction workflow tests added during Phase 2. The `firmware/` directory is a planned location for the teammate-maintained ESP32 `.ino` file and is not currently included. The synthetic four-bay dataset is generated locally by `generate_synthetic_train_ai.py` and is not part of the original tracked repository.
+The `tests/` directory contains the automated baseline and parking transaction workflow tests added during Phase 2. The `firmware/` directory is a planned location for the teammate-maintained ESP32 `.ino` file and is not currently included. The synthetic four-bay dataset is tracked in the original repository and can be regenerated locally by `generate_synthetic_train_ai.py`. Phase 3A–3C adds concurrency, recovery and API/administrative feedback tests.
 
 Local databases, certificates/private keys, virtual environments, startup scripts, and backup copies are excluded by `.gitignore`.
 
@@ -215,10 +219,13 @@ Check installed dependency consistency:
 ```powershell
 .\venv\Scripts\python.exe -m pip check
 ```
-Run the automated baseline and parking transaction tests:
+Run the automated baseline, parking transaction, concurrency, restart recovery and API tests:
 
 ```powershell
 .\venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+These tests use temporary SQLite databases and mock external service and hardware calls where needed.
 
 Load-test the two existing model bundles and perform a sample prediction using the project's five model features:
 
@@ -236,11 +243,12 @@ for filename in ("parking_model.pkl", "parking_model_synthetic.pkl"):
 '@ | .\venv\Scripts\python.exe -
 ```
 
-These checks do not replace end-to-end testing of the browser interface, database workflows, Blynk, serial communication, or physical gates. Automated application tests are planned but are not yet included in the baseline repository.
+These checks do not replace end-to-end testing of the browser interface, database workflows, Blynk, serial communication, or physical gates. The original baseline did not include automated tests; Phase 2 and Phase 3A–3C add them.
 
 ## Current limitations and planned work
 
-- Expand automated test coverage to include bay assignment/release, API access control, AI feature preparation, and additional parking-session edge cases. The current Phase 2 tests cover baseline database operations and the main parking payment/exit transaction workflow.
+- Expand test coverage for AI feature preparation, hardware command acknowledgements and additional parking-session edge cases. Phase 3A–3C covers competing payments, restart recovery, existing API access controls and administrative action feedback.
+- Driver payments and the gate scanner remain demonstration workflows: vehicle IDs and CSRF tokens do not authenticate the driver or scanner. Do not expose these workflows publicly or connect real payment services without reviewing authorization and deployment security.
 - Add the teammate-maintained ESP32 `.ino` firmware and a versioned hardware protocol document.
 - Document and validate the full Blynk datastream/pin mapping against the final firmware.
 - Validate AI forecasting on real observations from the target four-bay parking site before making real-world accuracy claims.
