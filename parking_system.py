@@ -285,6 +285,9 @@ def get_conn():
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
+_history_table = "occupancy_history"
+
+
 def init_db():
     conn = get_conn()
     try:
@@ -451,7 +454,18 @@ def init_db():
                 evaluated_at TEXT
             )
         """)
-        conn.execute("""CREATE TABLE IF NOT EXISTS occupancy_history (
+        # Some older installations already use occupancy_history for unrelated data.
+        # Leave that table and any dependent views or triggers intact.
+        global _history_table
+        schema = [(r[1], r[2].upper(), r[5]) for r in
+                  conn.execute("PRAGMA table_info(occupancy_history)")]
+        expected = [("source", "TEXT", 1), ("observed_at", "INTEGER", 2),
+                    ("occupied_bays", "INTEGER", 0)]
+        table = "occupancy_history"
+        if schema and schema != expected:
+            table = "ai_occupancy_history_v1"
+            print("[DB] Existing occupancy_history preserved. Using ai_occupancy_history_v1.")
+        conn.execute(f"""CREATE TABLE IF NOT EXISTS {table} (
             source TEXT NOT NULL,
             observed_at INTEGER NOT NULL,
             occupied_bays INTEGER NOT NULL CHECK (occupied_bays BETWEEN 0 AND 4),
@@ -459,6 +473,7 @@ def init_db():
         ) WITHOUT ROWID""")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_predictions_pending_due ON ai_predictions(evaluated_at, predicted_at) WHERE evaluated_at IS NULL")
         conn.commit()
+        _history_table = table
     finally:
         conn.close()
 
@@ -693,18 +708,19 @@ def occupancy_source():
 
 def history_feature(occupied, observed_at, *, record=False):
     """Return raw 30-minute change, history status and sample age in seconds."""
+    table = _history_table
     source = occupancy_source()
     target = observed_at - HISTORY_TARGET
     conn = None
     try:
         conn = get_conn()
         if record:
-            conn.execute("INSERT OR IGNORE INTO occupancy_history VALUES (?, ?, ?)",
+            conn.execute(f"INSERT OR IGNORE INTO {table} (source, observed_at, occupied_bays) VALUES (?, ?, ?)",
                          (source, observed_at, occupied))
-            conn.execute("DELETE FROM occupancy_history WHERE source=? AND observed_at < ?",
+            conn.execute(f"DELETE FROM {table} WHERE source=? AND observed_at < ?",
                          (source, observed_at - HISTORY_RETENTION))
             conn.commit()
-        row = conn.execute("""SELECT observed_at, occupied_bays FROM occupancy_history
+        row = conn.execute(f"""SELECT observed_at, occupied_bays FROM {table}
             WHERE source=? AND observed_at BETWEEN ? AND ?
             ORDER BY ABS(observed_at - ?), observed_at DESC LIMIT 1""",
             (source, target - HISTORY_TOLERANCE, observed_at - HISTORY_MINIMUM, target)).fetchone()
