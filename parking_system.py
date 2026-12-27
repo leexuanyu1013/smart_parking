@@ -454,6 +454,20 @@ def init_db():
                 evaluated_at TEXT
             )
         """)
+        # Old predictions have no trustworthy sensor source or target observation.
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(ai_predictions)")}
+        for name, kind in (("forecast_source", "TEXT"), ("target_epoch", "INTEGER"),
+                           ("matched_epoch", "INTEGER"), ("history_status", "TEXT"),
+                           ("evaluation_status", "TEXT NOT NULL DEFAULT 'LEGACY'")):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE ai_predictions ADD COLUMN {name} {kind}")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_ai_due_epoch
+                        ON ai_predictions(target_epoch) WHERE evaluation_status='PENDING'""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_ai_results
+                        ON ai_predictions(forecast_source, horizon_min, target_epoch DESC, pred_id DESC)
+                        WHERE evaluation_status IN ('MATCHED','MISSING')""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_ai_recent_source
+                        ON ai_predictions(forecast_source, horizon_min, pred_id DESC)""")
         # Some older installations already use occupancy_history for unrelated data.
         # Leave that table and any dependent views or triggers intact.
         global _history_table
@@ -615,17 +629,21 @@ def log_ai_prediction(
     prob_full_pct: float,
     risk_label: str,
     horizon_min: int = 30,
+    history_status=None,
+    issued_at=None,
 ):
+    issued = int(time.time() if issued_at is None else issued_at)
     conn = get_conn()
     try:
         conn.execute(
             """INSERT INTO ai_predictions
                (predicted_at, horizon_min, occupied_bays, occ_change_30m,
                 effective_hour, hour_clamped, pred_occ_pct, pred_bays,
-                prob_full_pct, risk_label, sim_mode)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                prob_full_pct, risk_label, sim_mode, forecast_source,
+                target_epoch, history_status, evaluation_status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""",
             (
-                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                datetime.fromtimestamp(issued).strftime("%Y-%m-%d %H:%M:%S"),
                 horizon_min,
                 occupied,
                 round(change_30m, 4),
@@ -636,6 +654,9 @@ def log_ai_prediction(
                 prob_full_pct,
                 risk_label,
                 int(DEMO_TIME_SCALE),
+                occupancy_source(),
+                issued + 60 * horizon_min,
+                history_status,
             ),
         )
         conn.commit()
@@ -644,46 +665,92 @@ def log_ai_prediction(
     finally:
         conn.close()
 
-def evaluate_due_predictions():
-    """Evaluate only forecasts whose 30-minute horizon has elapsed."""
-    now_dt = datetime.now()
-    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
-    # The current Stage 2 bundle is trained for a 30-minute horizon. Filtering
-    # in SQL prevents repeatedly scanning all newer, still-pending forecasts.
-    due_cutoff = (now_dt - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
-    with lock:
-        occ_now = state["bays"].count(1)
-        occ_pct_now = round((occ_now / 4.0) * 100.0, 1)
+# Wait for the full window so a later, closer observation can win.
+MATCH_WINDOW_SEC = 30
 
+
+def evaluate_due_predictions():
+    """Resolve each target once, even after downtime. Never substitute live state."""
+    now = int(time.time())
+    checked = datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S")
     conn = get_conn()
     try:
-        due_rows = conn.execute(
-            """SELECT pred_id, predicted_at, horizon_min
-               FROM ai_predictions
-               WHERE evaluated_at IS NULL AND predicted_at <= ?
-               ORDER BY predicted_at ASC LIMIT 500""",
-            (due_cutoff,),
-        ).fetchall()
+        due = conn.execute("""
+            SELECT pred_id, forecast_source, target_epoch FROM ai_predictions
+            WHERE evaluation_status='PENDING' AND target_epoch <= ?
+            ORDER BY target_epoch, pred_id LIMIT 500
+        """, (now - MATCH_WINDOW_SEC,)).fetchall()
         updates = []
-        for row in due_rows:
-            try:
-                pred_dt = datetime.strptime(row["predicted_at"], "%Y-%m-%d %H:%M:%S")
-            except (TypeError, ValueError):
-                continue
-            if now_dt >= pred_dt + timedelta(minutes=float(row["horizon_min"])):
-                updates.append((occ_pct_now, occ_now, now_str, row["pred_id"]))
+        for row in due:
+            target = row["target_epoch"]
+            sample = conn.execute(f"""
+                SELECT observed_at, occupied_bays FROM {_history_table}
+                WHERE source=? AND observed_at BETWEEN ? AND ?
+                ORDER BY ABS(observed_at - ?), observed_at LIMIT 1
+            """, (row["forecast_source"], target - MATCH_WINDOW_SEC,
+                  target + MATCH_WINDOW_SEC, target)).fetchone()
+            if sample is None:
+                updates.append(("MISSING", None, None, None, checked, row["pred_id"]))
+            else:
+                bays = sample["occupied_bays"]
+                updates.append(("MATCHED", sample["observed_at"], bays, bays * 25.0,
+                                checked, row["pred_id"]))
         if updates:
-            conn.executemany(
-                """UPDATE ai_predictions
-                   SET actual_occ_pct=?, actual_bays=?, evaluated_at=?
-                   WHERE pred_id=? AND evaluated_at IS NULL""",
-                updates,
-            )
+            conn.executemany("""
+                UPDATE ai_predictions SET evaluation_status=?, matched_epoch=?,
+                    actual_bays=?, actual_occ_pct=?, evaluated_at=?
+                WHERE pred_id=? AND evaluation_status='PENDING'
+            """, updates)
             conn.commit()
-    except sqlite3.Error as exc:
-        print(f"[AI EVAL WARN] Could not evaluate due predictions: {exc}")
+    except sqlite3.Error:
+        app.logger.exception("Could not evaluate due forecasts")
     finally:
         conn.close()
+
+
+def forecast_metrics():
+    """Latest 100 resolved 30-minute forecasts for the active data source."""
+    source = occupancy_source()
+    conn = get_conn()
+    try:
+        rows = conn.execute("""
+            SELECT predicted_at, pred_bays, occupied_bays, actual_bays, prob_full_pct, evaluation_status
+            FROM ai_predictions WHERE forecast_source=? AND horizon_min=30
+            AND evaluation_status IN ('MATCHED','MISSING')
+            ORDER BY target_epoch DESC, pred_id DESC LIMIT 100
+        """, (source,)).fetchall()
+    finally:
+        conn.close()
+    matched = [r for r in rows if r["evaluation_status"] == "MATCHED"]
+    n = len(matched)
+    result = dict(source=source, matched=n, missing=len(rows)-n, mae_bays=None,
+                  rmse_bays=None, persistence_mae_bays=None, brier=None, latest_match=None)
+    if n:
+        errors = [r["pred_bays"] - r["actual_bays"] for r in matched]
+        result.update(
+            latest_match={key: matched[0][key] for key in ("predicted_at", "pred_bays", "actual_bays")},
+            mae_bays=round(sum(map(abs, errors)) / n, 3),
+            rmse_bays=round(math.sqrt(sum(e*e for e in errors) / n), 3),
+            persistence_mae_bays=round(sum(abs(r["occupied_bays"] - r["actual_bays"])
+                                           for r in matched) / n, 3),
+            brier=round(sum((r["prob_full_pct"]/100 - int(r["actual_bays"] == 4))**2
+                            for r in matched) / n, 5),
+        )
+    return result
+
+
+def evaluation_summary(metrics):
+    label = (f"30-min {metrics['source']} · Up to 100 recent results · "
+             f"{metrics['matched']} matched · {metrics['missing']} missing")
+    if not metrics["matched"]:
+        return label + " · Waiting for matching observations"
+    latest = metrics["latest_match"]
+    return (label + f" · MAE {metrics['mae_bays']} bays · Unchanged baseline MAE "
+            f"{metrics['persistence_mae_bays']} bays · RMSE {metrics['rmse_bays']} bays"
+            f" · Brier {metrics['brier']} (lower is better)"
+            f" · Latest match from {latest['predicted_at']}: predicted {latest['pred_bays']}"
+            f" vs observed {latest['actual_bays']} bays")
+
 
 def get_recent_ai_predictions(limit=8):
     conn = get_conn()
@@ -767,7 +834,8 @@ def predict_ai_risk(occupied: int, sim_hour, log_pred=True, *, history=None):
     c_min, c_max = ai_bundle.get("change_bounds", [-0.25, 0.25])
 
     occ_rate_now = occupied / 4.0
-    raw_change_30m, _, age = history or history_feature(occupied, int(time.time()))
+    issued_at = int(time.time())
+    raw_change_30m, history_status, age = history or history_feature(occupied, issued_at)
     change_30m = float(np.clip(raw_change_30m, c_min, c_max))
 
     now = datetime.now()
@@ -809,6 +877,7 @@ def predict_ai_risk(occupied: int, sim_hour, log_pred=True, *, history=None):
             log_ai_prediction(
                 occupied, change_30m, eff_hour, hour_clamped,
                 pred_occ_pct, pred_bays, prob_full, risk, horizon_min,
+                history_status=history_status, issued_at=issued_at,
             )
         return risk, pred_occ_pct, pred_bays, prob_full, debug_text, clamp_note
     except Exception as exc:
@@ -2620,6 +2689,7 @@ HTML = """
 
     <section class="card anim-in d5">
       <div class="card-head"><h3>AI Prediction Log</h3><span class="card-meta">ai_predictions &mdash; 30-min horizon</span></div>
+      <p id="ai-evaluation" style="color:#f5cf73;line-height:1.6">{{ ai_summary }}</p>
       <div class="table-wrap">
         <table class="ai-table">
           <thead><tr><th>ID</th><th>Time</th><th>Now</th><th>d30</th><th>Hour</th><th>Pred +30m</th><th>Actual +30m</th><th>P(&ge;80%)</th><th>Risk</th></tr></thead>
@@ -2630,7 +2700,7 @@ HTML = """
               <td>{{ '%+.2f'|format(a.occ_change_30m) if a.occ_change_30m is not none else '-' }}</td>
               <td>{{ ('%.1f'|format(a.effective_hour) + ('*' if a.hour_clamped else '')) if a.effective_hour is not none else '-' }}</td>
               <td>{% if a.pred_bays is not none %}{{ '%.2f'|format(a.pred_bays) }}/4 ({{ '%.1f'|format(a.pred_occ_pct) if a.pred_occ_pct is not none else '-' }}%){% else %}-{% endif %}</td>
-              <td>{% if a.actual_bays is not none %}{{ a.actual_bays }}/4 ({{ '%.1f'|format(a.actual_occ_pct) }}%){% else %}-{% endif %}</td>
+              <td>{% if a.evaluation_status == 'MATCHED' %}{{ a.actual_bays }}/4 ({{ '%.1f'|format(a.actual_occ_pct) }}%){% else %}{{ a.evaluation_status }}{% endif %}</td>
               <td>{{ ('%.1f'|format(a.prob_full_pct) + '%') if a.prob_full_pct is not none else '-' }}</td><td>{{ a.risk_label }}</td>
             </tr>
             {% endfor %}
@@ -3404,8 +3474,9 @@ HTML = """
             ? ' <button type="button" class="btn btn-secondary" data-pass="' + Number(r.session_id) + '" data-vehicle="' + esc(r.vehicle_id) + '">Driver PIN</button>' : "") +
           "</td><td>" + esc(bayTxt) + "</td><td>" + esc(r.entry_time) + "</td><td>" + esc(r.billing_time || "-") + "</td><td>" + esc(r.payment_time || "-") + "</td><td>" + esc(r.exit_time || "-") + "</td><td>" + esc(r.cancelled_at || "-") + "</td><td>" + dur + "</td><td>" + fmt(r.parking_fee, 2) + "</td><td>" + esc(r.payment_status) + '</td><td><span class="' + stCls + '">' + esc(r.session_status) + "</span></td></tr>";
       }).join("");
+      document.getElementById("ai-evaluation").textContent = data.ai_summary;
       document.getElementById("ai-tbody").innerHTML = (data.ai_rows || []).map(a => {
-        const act = (a.actual_bays !== null && a.actual_bays !== undefined) ? esc(a.actual_bays) + "/4 (" + fmt(a.actual_occ_pct, 1) + "%)" : "-";
+        const act = (a.evaluation_status === "MATCHED") ? esc(a.actual_bays) + "/4 (" + fmt(a.actual_occ_pct, 1) + "%)" : esc(a.evaluation_status);
         return "<tr><td>" + esc(a.pred_id) + "</td><td>" + esc(a.predicted_at) + "</td><td>" + esc(a.occupied_bays) + "/4</td><td>" + fmtS(a.occ_change_30m, 2) + "</td><td>" + fmt(a.effective_hour, 1) + (a.hour_clamped ? "*" : "") + "</td><td>" + fmt(a.pred_bays, 2) + "/4 (" + fmt(a.pred_occ_pct, 1) + "%)</td><td>" + act + "</td><td>" + fmt(a.prob_full_pct, 1) + "%</td><td>" + esc(a.risk_label) + "</td></tr>";
       }).join("");
       handleVehicleLifecycle(data);
@@ -4823,7 +4894,7 @@ DRIVER_HOME_HTML = """
       const latestOcc = Number(latest.occupied_bays);
       const latestPred = Number(latest.pred_bays);
       const peakPred = Math.max(...predictedValues);
-      const verified = history.filter(row => isValidNum(row.actual_bays));
+      const verified = history.filter(row => row.evaluation_status === "MATCHED" && isValidNum(row.actual_bays));
       if (statsEl) {
         statsEl.textContent = "";
         const chips = [
@@ -6311,9 +6382,9 @@ def api_ai_forecast_history():
         rows = conn.execute(
             """SELECT pred_id, predicted_at, horizon_min, occupied_bays, pred_bays,
                       pred_occ_pct, prob_full_pct, risk_label, hour_clamped,
-                      actual_bays, actual_occ_pct, evaluated_at
-               FROM ai_predictions
-               ORDER BY pred_id DESC LIMIT 12"""
+                      actual_bays, actual_occ_pct, evaluated_at, evaluation_status
+               FROM ai_predictions WHERE forecast_source=? AND horizon_min=30
+               ORDER BY pred_id DESC LIMIT 12""", (occupancy_source(),)
         ).fetchall()
     except sqlite3.Error:
         app.logger.exception("Driver AI forecast-history query failed")
@@ -6776,7 +6847,10 @@ def build_admin_state_snapshot():
 
 
 def build_admin_payload():
+    metrics = forecast_metrics()
     return {
+        "ai_metrics": metrics,
+        "ai_summary": evaluation_summary(metrics),
         "state": build_admin_state_snapshot(),
         "rows": get_sessions(),
         "ai_rows": [dict(r) for r in get_recent_ai_predictions(8)],
@@ -6802,6 +6876,7 @@ def admin_dashboard():
         state=build_admin_state_snapshot(),
         rows=get_sessions(),
         ai_rows=get_recent_ai_predictions(8),
+        ai_summary=evaluation_summary(forecast_metrics()),
         demo=DEMO_TIME_SCALE,
         use_serial=USE_SERIAL,
         server_now_ms=int(time.time() * 1000),
