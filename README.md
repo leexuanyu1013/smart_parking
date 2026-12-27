@@ -39,6 +39,7 @@ smart_parking/
 ├── tests/
 │   ├── test_baseline.py
 │   ├── test_occupancy_history.py
+│   ├── test_forecast_evaluation.py
 │   ├── test_parking_workflow.py
 │   ├── test_concurrency.py
 │   ├── test_recovery.py
@@ -262,6 +263,36 @@ The closest eligible sample to 30 minutes ago wins. The app divides the change i
 occupied bays by four, scales it to 30 minutes using elapsed seconds, and applies
 the loaded model's input bounds. Readiness describes data availability, not
 forecast accuracy. Both original model files remain unchanged.
+
+## Phase 5C forecast evaluation
+
+Stop the server and back up parking.db before the first launch. Startup adds
+evaluation columns and indexes to ai_predictions. Previous rows keep their
+original values and receive LEGACY status because their observation source
+cannot be verified. The public trend starts with fresh records for the active
+source. Phase 5B occupancy samples remain available, including those in
+ai_occupancy_history_v1 on installations with an older occupancy_history table.
+
+Open **Admin Dashboard → AI Prediction Log**. The newest eight forecasts will
+usually be PENDING. The summary above them shows the latest matched pair and
+up to 100 recently resolved 30-minute forecasts for the active source. The
+authenticated /api/admin/status response includes ai_metrics and ai_summary.
+
+- Each new forecast stores the source, input history status and target time.
+  The target uses elapsed real time, independent of accelerated billing.
+- The evaluator runs about every 30 seconds. It waits until 30 seconds after
+  the target, then finds the closest same-source sample within 30 seconds
+  either side. Earlier samples win ties. Allow about 31 minutes for first results.
+- MATCHED rows store the observation time and occupancy. MISSING means no
+  suitable sample survived, for example after downtime. These rows are excluded
+  from error calculations. The evaluator handles up to 500 due rows per cycle.
+- MAE is average absolute error in bays. Compare it with the unchanged baseline
+  using the original bay count as the forecast. RMSE weights large errors more.
+  Brier score averages squared probability errors for reaching at least 80%
+  occupancy (four of four bays). Smaller values are better for all three scores.
+- Metrics include warm-up and simulated-hour forecasts. Repeated snapshots can
+  overlap. Simulation results describe the demo only. They do not establish
+  real-world accuracy or retrain a model.
 
 ## Validation commands
 
