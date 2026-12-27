@@ -60,6 +60,24 @@ class OccupancyHistoryTests(IsolatedParking, unittest.TestCase):
         self.sample(2, 0)
         self.assertEqual(len(self.rows()), 1)
 
+    def test_legacy_four_column_table_preserved_across_restarts(self):
+        sid = self.insert_session()
+        self.addCleanup(setattr, p, "_history_table", p._history_table)
+        conn = p.get_conn()
+        try:
+            conn.execute("DROP TABLE occupancy_history")
+            conn.execute("CREATE TABLE occupancy_history (id INTEGER, stamp TEXT, used INTEGER, free INTEGER)")
+            conn.execute("INSERT INTO occupancy_history VALUES (1, 'original', 3, 1)")
+            conn.commit()
+        finally:
+            conn.close()
+        p.init_db()
+        self.assertEqual(self.sample(1, 1800)[1], "WARMING UP")
+        p.init_db()
+        self.assertEqual(self.sample(2, 0), (.25, "READY", 1800))
+        self.assertEqual([tuple(r) for r in self.rows()], [(1, "original", 3, 1)])
+        self.assertEqual(self.row(sid)["vehicle_id"], "CAR001")
+
     def test_existing_database_upgrade_and_restart(self):
         sid = self.insert_session()
         conn = p.get_conn()
