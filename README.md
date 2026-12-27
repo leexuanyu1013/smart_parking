@@ -2,7 +2,7 @@
 
 A four-bay smart parking project built around a Python/Flask web application, SQLite session storage, Random Forest occupancy forecasting, and an ESP32-based hardware interface. The repository also includes scripts for generating and comparing AI models.
 
-> **Project status:** This README documents the original application baseline at commit `ac975814cc6630d05f7e8795e8173735f8e6e621`, together with the documentation, dependency, and automated testing additions made during Phases 2 and 3A–3D.2. Hardware firmware is maintained separately by a teammate and is not currently included in this repository. Verify the local configuration before connecting physical hardware or exposing the application to a network.
+> **Project status:** This README documents the original application baseline at commit `ac975814cc6630d05f7e8795e8173735f8e6e621`, together with the documentation, dependency, and automated testing additions made during Phases 2 and 3A–3D.2, 3D.4 and 3E. Hardware firmware is maintained separately by a teammate and is not currently included in this repository. Verify the local configuration before connecting physical hardware or exposing the application to a network.
 
 ## Features represented in the repository
 
@@ -43,7 +43,8 @@ smart_parking/
 │   ├── test_recovery.py
 │   ├── test_api_security.py
 │   ├── test_admin_authentication.py
-│   └── test_driver_pin.py
+│   ├── test_driver_pin.py
+│   └── test_session_validation.py
 └── README.md
 ```
 The `tests/` directory contains the automated baseline and parking transaction workflow tests added during Phase 2. The `firmware/` directory is a planned location for the teammate-maintained ESP32 `.ino` file and is not currently included. The synthetic four-bay dataset is tracked in the original repository and can be regenerated locally by `generate_synthetic_train_ai.py`. Phase 3A–3C adds concurrency, recovery and API/administrative feedback tests. Phase 3D.1 adds admin authentication tests.
@@ -104,6 +105,15 @@ $env:BLYNK_TOKEN = "<set-your-blynk-device-token>"
 ```
 
 `FLASK_SECRET_KEY` should be a long, unpredictable value and must remain stable across restarts when persistent browser sessions are required. Rotate any token or credential that may have been exposed. The repository's `.gitignore` excludes local `start.ps1`, `.env` files, certificate files, private keys, and SQLite database files; still check that secrets have never been committed before publishing changes.
+
+### Session and API validation (Phases 3D.4 and 3E)
+
+The scanner remains a supervised ANPR demonstration with no extra login or PIN. Keep it on a trusted, isolated demo network. Anyone who can reach the scanner can initiate entry or checkout. Do not publish it through a public tunnel or connect physical gates until scanner authorization has been addressed.
+
+- Dashboard polling no longer refreshes permanent cookies. Reloading My Parking checks the live ticket before resuming a pass. Existing admin and driver time limits apply.
+- Simulated vehicles use CAR001 through CAR004. Session IDs must be positive SQLite integers. Small form and JSON submissions are capped at 64 KiB. The camera decodes QR codes locally.
+- Responses prevent caching, framing and MIME sniffing and limit referrers to the same origin. Open pages directly, outside an iframe.
+- Run the validation commands below. The suite includes a three-browser simulated transaction and checks that clearance revokes driver access. For a manual check use separate administrator, scanner and driver browsers. Scan entry, assign the bay, reveal and enter the driver PIN, scan exit, pay and clear the exit. Confirm the bay is free and the pass no longer opens. No database or dependency change from Phase 3D.2.
 
 ### Driver tickets (Phase 3D.2)
 
@@ -265,7 +275,7 @@ for filename in ("parking_model.pkl", "parking_model_synthetic.pkl"):
 '@ | .\venv\Scripts\python.exe -
 ```
 
-These checks do not replace end-to-end testing of the browser interface, database workflows, Blynk, serial communication, or physical gates. The original baseline did not include automated tests; Phase 2 and Phase 3A–3D.2 add them.
+These checks do not replace end-to-end testing of the browser interface, database workflows, Blynk, serial communication, or physical gates. The original baseline did not include automated tests; Phase 2 and Phase 3A–3D.2, 3D.4 and 3E add them.
 
 ## Current limitations and planned work
 
