@@ -2105,6 +2105,14 @@ HTML = """
     .st-CANCELLED{background:#475569;}
     .table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid rgba(255,255,255,.10);border-radius:12px;background:#0c1017;}
     table{width:100%;min-width:780px;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums;}
+    #ai-demo .demo-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));gap:12px;margin:16px 0}
+    #ai-demo .demo-grid div{padding:15px;background:#0c1017;border:1px solid #29303c;border-radius:12px;color:#adb9c9}
+    #ai-demo strong{display:block;color:#fff;font-size:1.4rem;margin-top:6px;font-variant-numeric:tabular-nums}
+    #ai-demo .demo-controls{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+    #ai-demo progress{width:100%;height:10px;accent-color:#ffc21c;margin:12px 0}
+    #ai-demo button:disabled{opacity:.45;cursor:default}
+    #ai-demo p{line-height:1.5;color:#bcc8d8}
+    #ai-demo #demo-message{color:#ffca39}
     table.ai-table{min-width:680px;}
     th,td{padding:8px 9px;border-bottom:1px solid rgba(255,255,255,.06);text-align:left;white-space:nowrap;color:#dbe4f2;}
     th{background:#161d29;color:var(--gold);font-family:var(--fd);font-size:13.5px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;}
@@ -2685,6 +2693,28 @@ HTML = """
           </tbody>
         </table>
       </div>
+    </section>
+
+    <section class="card anim-in d5" id="ai-demo">
+      <div class="card-head"><h3>AI Forecast Demo</h3><span class="card-meta">SIMULATION ONLY &middot; 60&times; SPEED</span></div>
+      <p>Replay 30 minutes in 30 seconds. The AI forecasts once at 13:00 using simulated history.
+      This replay stays separate from live bays, gates and evaluation results.</p>
+      <div class="demo-grid">
+        <div>Simulated time<strong id="demo-clock">13:00</strong></div>
+        <div>Forecast for 13:30<strong id="demo-forecast">&mdash;</strong></div>
+        <div>Simulated occupancy<strong id="demo-current">&mdash;</strong></div>
+        <div>Absolute error at 13:30<strong id="demo-error">&mdash;</strong></div>
+      </div>
+      <div id="demo-status" role="status">Checking demo status...</div>
+      <progress id="demo-progress" max="30" value="0" aria-label="Elapsed simulated minutes"></progress>
+      <div class="demo-controls">
+        <label for="demo-scenario">Scenario</label>
+        <select id="demo-scenario"><option value="filling">Filling up</option><option value="clearing">Clearing out</option><option value="steady">Steady demand</option></select>
+        <button type="button" class="btn btn-amber" id="demo-start" disabled>Start AI Demo</button>
+        <button type="button" class="btn btn-secondary" id="demo-stop" disabled>Stop AI Demo</button>
+        <button type="button" class="btn btn-secondary" id="demo-reset" disabled>Reset AI Demo</button>
+      </div>
+      <p id="demo-message" role="alert"></p>
     </section>
 
     <section class="card anim-in d5">
@@ -3481,6 +3511,52 @@ HTML = """
       }).join("");
       handleVehicleLifecycle(data);
     }
+    // Poll only the lightweight demo endpoint while the presentation is running.
+    (() => {
+      const el = key => document.getElementById("demo-" + key);
+      let busy = false, running = false, queued = null, retry = null;
+      async function sync(action) {
+        if (busy) { if (action) queued = action; return; }
+        clearTimeout(retry);
+        busy = true;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 8000);
+        try {
+          const options = {cache:"no-store", signal:controller.signal};
+          if (action) Object.assign(options, {
+            method:"POST", headers:{"Content-Type":"application/json","X-CSRF-Token":CSRF_TOKEN},
+            body:JSON.stringify({action, scenario:el("scenario").value})
+          });
+          const response = await fetch("/api/admin/ai-demo", options);
+          if (response.status === 401) { location.assign("/admin/login"); return; }
+          const d = await response.json();
+          if (!response.ok) throw new Error(d.error || "Unable to update demo.");
+          el("message").textContent = "";
+          running = d.status === "RUNNING";
+          if (d.scenario && (running || action || el("start").disabled)) el("scenario").value = d.scenario;
+          el("scenario").disabled = running;
+          el("start").disabled = running;
+          el("stop").disabled = !running;
+          el("reset").disabled = d.status === "IDLE";
+          el("progress").value = d.elapsed;
+          el("clock").textContent = "13:" + String(Math.floor(d.elapsed)).padStart(2,"0");
+          el("forecast").textContent = d.predicted == null ? "—" : d.predicted.toFixed(2) + " / 4";
+          el("current").textContent = d.observed == null ? "—" : d.observed + " / 4";
+          el("error").textContent = d.error == null ? "—" : d.error.toFixed(2) + " bays";
+          el("status").textContent = d.status === "IDLE" ? "Ready to start · 30 s" :
+            d.status + (running ? " · " + Math.ceil(30-d.elapsed) + " s left" : "") +
+            " · " + d.scenario + " · 12:30 → 13:00: " + d.previous + " → " + d.initial +
+            " bays · Probability of full occupancy: " + d.probability.toFixed(1) + "%";
+        } catch(e) {
+          el("message").textContent = e.message || "Demo unavailable.";
+          if (!action || e.name === "AbortError" || e.name === "TypeError") retry = setTimeout(() => sync(), 3000);
+        } finally { clearTimeout(timeout); busy=false; if (queued) { const next=queued; queued=null; sync(next); } }
+      }
+      for (const action of ["start","stop","reset"]) el(action).onclick = () => sync(action);
+      sync();
+      setInterval(() => { if (running && !document.hidden) sync(); }, 1000);
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) sync(); });
+    })();
     let adminStateEpoch = 0;
 
     function applyAdminPayload(data) {
@@ -6844,6 +6920,76 @@ def build_admin_state_snapshot():
             "exit_authorized": dict(state["exit_authorized"]) if state["exit_authorized"] else None,
             "last_event": state["last_event"],
         }
+
+
+# A single in-memory presentation shared by admin tabs in the Waitress process.
+# Counts represent 12:30, 13:00 and five-minute steps through 13:30.
+DEMO_PATHS = {
+    "filling": (1, 2, 2, 3, 3, 4, 3, 4),
+    "clearing": (4, 3, 3, 2, 2, 1, 1, 0),
+    "steady": (2, 2, 2, 1, 2, 2, 2, 2),
+}
+_demo_lock = threading.Lock()
+_demo_run = None
+
+
+def _demo_snapshot():
+    """Caller holds _demo_lock. Elapsed time is independent of browser polling."""
+    run = _demo_run
+    if run is None:
+        return {"status": "IDLE", "elapsed": 0}
+    elapsed = run.get("stopped")
+    if elapsed is None:
+        elapsed = min(30, max(0, time.monotonic() - run["start"]))
+    complete = elapsed >= 30
+    path = DEMO_PATHS[run["scenario"]]
+    observed = path[1 + int(elapsed // 5)]
+    return dict(status="COMPLETE" if complete else "STOPPED" if "stopped" in run else "RUNNING",
+                elapsed=elapsed, scenario=run["scenario"], previous=path[0], initial=path[1],
+                observed=observed, predicted=run["predicted"], probability=run["probability"],
+                error=round(abs(run["predicted"] - observed), 2) if complete else None)
+
+
+@app.route("/api/admin/ai-demo", methods=["GET", "POST"])
+@admin_required
+def admin_ai_demo():
+    global _demo_run
+    with _demo_lock:
+        if request.method == "POST":
+            payload = request.get_json(silent=True)
+            if not isinstance(payload, dict):
+                return jsonify(error="Expected a demo action."), 400
+            action = payload.get("action")
+            snapshot = _demo_snapshot()
+            if action == "reset":
+                _demo_run = None
+            elif action == "stop":
+                if snapshot["status"] != "RUNNING":
+                    return jsonify(error="No active demo."), 409
+                _demo_run["stopped"] = snapshot["elapsed"]
+            elif action == "start":
+                if snapshot["status"] == "RUNNING":
+                    return jsonify(error="A demo is already running."), 409
+                scenario = payload.get("scenario")
+                if not isinstance(scenario, str) or scenario not in DEMO_PATHS:
+                    return jsonify(error="Choose a valid scenario."), 400
+                if ai_bundle is None or ai_bundle.get("horizon_minutes", 30) != 30:
+                    return jsonify(error="A loaded 30-minute AI model is required."), 503
+                previous, initial = DEMO_PATHS[scenario][:2]
+                # Pass only the two past observations to inference. Never read live history.
+                result = predict_ai_risk(initial, 13, log_pred=False,
+                                         history=((initial - previous) / 4, "READY", 1800))
+                predicted, probability = result[2:4]
+                if (predicted is None or probability is None or
+                        not 0 <= predicted <= 4 or not 0 <= probability <= 100):
+                    return jsonify(error="Forecast unavailable. Check model status."), 503
+                _demo_run = dict(scenario=scenario, predicted=predicted,
+                                 probability=probability, start=time.monotonic())
+            else:
+                return jsonify(error="Unknown demo action."), 400
+        response = jsonify(_demo_snapshot())
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
 
 def build_admin_payload():
