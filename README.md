@@ -40,6 +40,7 @@ smart_parking/
 │   ├── test_baseline.py
 │   ├── test_occupancy_history.py
 │   ├── test_forecast_evaluation.py
+│   ├── test_ai_demo.py
 │   ├── test_parking_workflow.py
 │   ├── test_concurrency.py
 │   ├── test_recovery.py
@@ -293,6 +294,33 @@ authenticated /api/admin/status response includes ai_metrics and ai_summary.
 - Metrics include warm-up and simulated-hour forecasts. Repeated snapshots can
   overlap. Simulation results describe the demo only. They do not establish
   real-world accuracy or retrain a model.
+
+## Phase 5D accelerated AI demonstration
+
+Sign in and scroll to **Admin Dashboard → AI Forecast Demo**, above the AI
+Prediction Log. Choose a scenario and click **Start AI Demo**. Each second
+represents one simulated minute. No warm-up or manual vehicle scans are needed.
+
+| Scenario | 12:30 history | 13:00 initial | 13:30 simulated outcome |
+|---|---:|---:|---:|
+| Filling up | 1 | 2 | 4 |
+| Clearing out | 4 | 3 | 0 |
+| Steady demand | 2 | 2 | 2 |
+
+The loaded model gets the initial occupancy, change since 12:30, 13:00 and
+the server's current weekday/weekend features. Normal model bounds still apply.
+The server freezes one forecast before replaying the scripted counts in
+five-minute steps. At 13:30 the absolute error is the difference in bays
+between that forecast and the simulated final count, ignoring the sign.
+This illustrates the method. It cannot establish real-world model accuracy.
+
+**Stop AI Demo** freezes an unfinished run without scoring it. **Start AI Demo**
+starts a fresh run. **Reset AI Demo** clears the replay only. One in-memory
+run is shared by admins on the same Waitress process. Refreshing retrieves
+the current run. Restarting the server clears it. The controls use the existing
+admin session and CSRF protection. The normal forecast worker continues in
+parallel. Demo observations and scores never enter the public chart, Phase 5C
+metrics, billing, hardware controls or Blynk. No model files are written.
 
 ## Validation commands
 
