@@ -2,7 +2,7 @@
 
 A four-bay smart parking project built around a Python/Flask web application, SQLite session storage, Random Forest occupancy forecasting, and an ESP32-based hardware interface. The repository also includes scripts for generating and comparing AI models.
 
-> **Project status:** This README documents the original application baseline at commit `ac975814cc6630d05f7e8795e8173735f8e6e621`, together with the documentation, dependency, and automated testing additions made during Phases 2 and 3A–3D.1. Hardware firmware is maintained separately by a teammate and is not currently included in this repository. Verify the local configuration before connecting physical hardware or exposing the application to a network.
+> **Project status:** This README documents the original application baseline at commit `ac975814cc6630d05f7e8795e8173735f8e6e621`, together with the documentation, dependency, and automated testing additions made during Phases 2 and 3A–3D.2. Hardware firmware is maintained separately by a teammate and is not currently included in this repository. Verify the local configuration before connecting physical hardware or exposing the application to a network.
 
 ## Features represented in the repository
 
@@ -42,7 +42,8 @@ smart_parking/
 │   ├── test_concurrency.py
 │   ├── test_recovery.py
 │   ├── test_api_security.py
-│   └── test_admin_authentication.py
+│   ├── test_admin_authentication.py
+│   └── test_driver_pin.py
 └── README.md
 ```
 The `tests/` directory contains the automated baseline and parking transaction workflow tests added during Phase 2. The `firmware/` directory is a planned location for the teammate-maintained ESP32 `.ino` file and is not currently included. The synthetic four-bay dataset is tracked in the original repository and can be regenerated locally by `generate_synthetic_train_ai.py`. Phase 3A–3C adds concurrency, recovery and API/administrative feedback tests. Phase 3D.1 adds admin authentication tests.
@@ -104,6 +105,15 @@ $env:BLYNK_TOKEN = "<set-your-blynk-device-token>"
 
 `FLASK_SECRET_KEY` should be a long, unpredictable value and must remain stable across restarts when persistent browser sessions are required. Rotate any token or credential that may have been exposed. The repository's `.gitignore` excludes local `start.ps1`, `.env` files, certificate files, private keys, and SQLite database files; still check that secrets have never been committed before publishing changes.
 
+### Driver tickets (Phase 3D.2)
+
+1. Stop the server and back up parking.db (including any WAL and SHM files) before upgrading. Startup adds driver_passes and a cleanup trigger. Existing parking records are retained. Use a stable, private FLASK_SECRET_KEY across restarts. Changing it requires replacing previously issued PINs.
+2. Scan the same vehicle QR at entry and exit as before. An entry creates a random ticket seed. In Admin Dashboard, scroll to the parking_sessions table, locate the open session and choose **Driver PIN** beside the vehicle. Choose **Reveal once** and privately give the six digits to that driver. The dialog closes after 30 seconds or when hidden. Existing open sessions can also be issued a ticket. **Replace PIN** revokes the previous PIN and all grants for this session. Confirm the driver's identity before replacing.
+3. In a separate driver browser or private window open /my-parking. Enter the plate ID and PIN (including leading zeroes). Keep the admin browser private. One driver pass is active per browser session. Use **Lock pass** before handing over the device. Authorization lasts up to 30 minutes. Unlock again with the current PIN if the session remains open. Admin login/logout clears grants in the same browser.
+4. Scan at exit to prepare checkout. Pay Now is simulated and requires a matching authorized session. After physical or simulated clearance, or cancellation, access ends. The public deck still shows occupancy without vehicle IDs.
+
+Five consecutive failed six-digit attempts block new PIN verification for that ticket for five minutes, across browsers. Successful verification resets the count. The PIN stays out of dashboard polling, URLs and SQLite plaintext. The verifier uses a server-keyed HMAC. Keep the server key separate from database backups. Browser grants are signed cookies. Locking clears the current browser grant, but to invalidate a copied cookie use Replace PIN. Only use on a trusted demo setup. Scanner authorization is still pending.
+
 ### Administrator login protection (Phase 3D.1)
 
 - Five failed password attempts from the same client IP within a five-minute window trigger a five-minute cooldown. The fifth failure and subsequent attempts during the cooldown return HTTP 429 with a `Retry-After` header; even a correct password must wait. Four earlier failures return HTTP 401. A successful login before the limit clears the failure counter. Requests rejected by CSRF do not count as password attempts.
@@ -111,7 +121,7 @@ $env:BLYNK_TOKEN = "<set-your-blynk-device-token>"
 - Login uses the existing `ADMIN_PASSWORD` environment variable; if unset, login is unavailable (HTTP 503). The existing Flask secret and cookie settings remain in use. Login rotates the CSRF token.
 - Admin authorization expires 30 minutes after successful login regardless of dashboard polling. Old sessions without the new authentication timestamp require login again. Unauthenticated browser pages redirect to login; admin JSON/AJAX requests with valid CSRF (where applicable) return HTTP 401. Admin responses and login pages are marked no-store; logout remains a CSRF-protected POST and clears the browser session. Signed client-side cookies are not centrally revocable; a stolen cookie can remain valid until its original expiry, so use HTTPS for remote access and protect the Flask secret.
 - For local testing keep `TRUST_PROXY=0`. Enable it only behind an explicitly trusted, correctly configured proxy that overwrites/sanitizes forwarded headers and prevents direct external access to the backend. The limiter uses Flask's resolved client address, not raw headers. All clients may share a limit if a proxy does not expose trusted client addresses.
-- Driver Portal and scanner authorization remain separate planned phases. Do not expose the prototype publicly or connect live payment/hardware solely on the basis of this admin protection.
+- Scanner authorization remains a separate planned phase. Do not expose the prototype publicly or connect live payment/hardware solely on the basis of this admin protection.
 
 For a local manual check, open the admin login, submit an incorrect password five times, observe the retry message, then wait five minutes and confirm your correct password works. The automated tests use controlled clocks so the test suite does not wait five or thirty minutes. No additional packages or database migrations are required.
 
@@ -255,12 +265,12 @@ for filename in ("parking_model.pkl", "parking_model_synthetic.pkl"):
 '@ | .\venv\Scripts\python.exe -
 ```
 
-These checks do not replace end-to-end testing of the browser interface, database workflows, Blynk, serial communication, or physical gates. The original baseline did not include automated tests; Phase 2 and Phase 3A–3D.1 add them.
+These checks do not replace end-to-end testing of the browser interface, database workflows, Blynk, serial communication, or physical gates. The original baseline did not include automated tests; Phase 2 and Phase 3A–3D.2 add them.
 
 ## Current limitations and planned work
 
 - Expand test coverage for AI feature preparation, hardware command acknowledgements and additional parking-session edge cases. Phase 3A–3C covers competing payments, restart recovery, existing API access controls and administrative action feedback.
-- Driver payments and the gate scanner remain demonstration workflows: vehicle IDs and CSRF tokens do not authenticate the driver or scanner. Do not expose these workflows publicly or connect real payment services without reviewing authorization and deployment security.
+- Driver payments and the gate scanner remain demonstration workflows: the driver needs an issued PIN, but the scanner still lacks independent authorization. Do not expose these workflows publicly or connect real payment services without reviewing authorization and deployment security.
 - Add the teammate-maintained ESP32 `.ino` firmware and a versioned hardware protocol document.
 - Document and validate the full Blynk datastream/pin mapping against the final firmware.
 - Validate AI forecasting on real observations from the target four-bay parking site before making real-world accuracy claims.
