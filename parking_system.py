@@ -101,6 +101,8 @@ if os.environ.get("TRUST_PROXY", "0") == "1":
 # A temporary secret is generated only to keep local development usable.
 app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
 app.config.update(
+    MAX_CONTENT_LENGTH=64 * 1024,  # Small forms and JSON only. QR decoding stays on the phone.
+    SESSION_REFRESH_EACH_REQUEST=False,  # Polls must not rewrite stale session cookies.
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=(os.environ.get("COOKIE_SECURE", "0") == "1"),
@@ -181,9 +183,33 @@ def csrf_token_value():
         session["_csrf_token"] = token
     return token
 
+@app.after_request
+def protect_browser_responses(response):
+    # Include redirects, rejected requests and pages that embed CSRF tokens.
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "same-origin"
+    return response
+
+
+@app.errorhandler(404)
+@app.errorhandler(405)
+@app.errorhandler(413)
+def request_error(error):
+    if request.path.startswith("/api/"):
+        return jsonify(error=error.name), error.code, {
+            k: v for k, v in error.get_headers() if k.lower() == "allow"
+        }
+    return error
+
+
 @app.before_request
 def protect_post_requests_with_csrf():
     if request.method == "POST":
+        if request.content_length is not None and request.content_length > app.config["MAX_CONTENT_LENGTH"]:
+            from werkzeug.exceptions import RequestEntityTooLarge
+            raise RequestEntityTooLarge()
         supplied = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token", "")
         expected = session.get("_csrf_token", "")
         valid = (
@@ -931,12 +957,14 @@ def on_ir2_vehicle_detected():
 
 # ==================== PARKING LOGIC (DB-FIRST, LOCK-SERIALIZED) ====================
 def parse_optional_int(raw):
-    if raw is None or str(raw).strip() == "":
-        return None
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return None
+    """Accept positive SQLite identifiers and bay numbers without lossy coercion."""
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not (1 <= len(raw) <= 19 and raw.isascii() and raw.isdecimal()):
+            return None
+        raw = int(raw)
+    return raw if type(raw) is int and 0 < raw < 2**63 else None
+
 
 def has_open_session(conn, vehicle_id: str) -> bool:
     row = conn.execute(
@@ -6190,8 +6218,10 @@ def driver_scan_page():
 
 @app.route("/my-parking", methods=["GET"])
 def my_parking_page():
-    grant = session.get("driver_pass")
-    resume = grant[0] if grant and time.time() < grant[3] else ""
+    grant = _driver_grant()
+    resume = grant[0] if grant and _read_driver_session(grant) is not None else ""
+    if not resume:
+        session.pop("driver_pass", None)
     return admin_no_store(render_cached_template("my_parking_page", MY_PARKING_HTML,
                           csrf_token=csrf_token_value(), resume_vehicle=resume))
 
@@ -6303,6 +6333,8 @@ def driver_unlock():
     if not isinstance(vid, str) or not isinstance(pin, str) or len(pin) != 6 or not pin.isascii() or not pin.isdigit():
         return _driver_error()
     vid = vid.strip().upper()
+    if vid not in {"CAR001", "CAR002", "CAR003", "CAR004"}:
+        return _driver_error()
     conn = get_conn()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -6333,11 +6365,32 @@ def driver_lock():
     return admin_no_store(jsonify(success=True))
 
 
-def _driver_grant(vid):
+def _driver_grant(vid=None):
     grant = session.get("driver_pass")
-    if grant and grant[0] == vid and time.time() < grant[3]:
-        return grant
-    return None
+    if not isinstance(grant, list) or len(grant) != 4:
+        return None
+    vehicle, sid, version, expiry = grant
+    if (not isinstance(vehicle, str) or (vid is not None and vehicle != vid)
+            or type(sid) is not int or not 0 < sid < 2**63
+            or not isinstance(version, str) or type(expiry) not in (int, float)
+            or not 0 < expiry - time.time() <= DRIVER_ACCESS_SECONDS):
+        return None
+    return grant
+
+
+def _read_driver_session(grant):
+    """Use the same live ticket check for browser resume and API reads."""
+    vehicle_id = grant[0]
+    conn = get_conn()
+    try:
+        row = conn.execute("""SELECT p.session_id, vehicle_id, bay_number, entry_time, billing_time,
+            payment_time, exit_time, duration_minutes, parking_fee, payment_status, session_status
+            FROM parking_sessions p JOIN driver_passes d USING(session_id)
+            WHERE vehicle_id=? AND p.session_id=? AND d.version=? AND d.verifier IS NOT NULL
+            AND session_status IN (?, ?, ?)""", (vehicle_id, grant[1], grant[2], *OPEN_STATES)).fetchone()
+    finally:
+        conn.close()
+    return row
 
 
 @app.route("/api/session/<vehicle_id>", methods=["GET"])
@@ -6348,15 +6401,7 @@ def api_vehicle_session(vehicle_id):
     grant = _driver_grant(vehicle_id)
     if not grant:
         return _driver_error()
-    conn = get_conn()
-    try:
-        row = conn.execute("""SELECT p.session_id, vehicle_id, bay_number, entry_time, billing_time,
-            payment_time, exit_time, duration_minutes, parking_fee, payment_status, session_status
-            FROM parking_sessions p JOIN driver_passes d USING(session_id)
-            WHERE vehicle_id=? AND p.session_id=? AND d.version=? AND d.verifier IS NOT NULL
-            AND session_status IN (?, ?, ?)""", (vehicle_id, grant[1], grant[2], *OPEN_STATES)).fetchone()
-    finally:
-        conn.close()
+    row = _read_driver_session(grant)
     if row is None:
         return _driver_error()
     result = dict(row)
@@ -6759,6 +6804,8 @@ def sim_entry():
     if USE_SERIAL:
         return ("Simulation entry disabled in hardware mode.", 403)
     vehicle_id = request.form.get("vehicle_id", "").strip().upper()
+    if vehicle_id not in {"CAR001", "CAR002", "CAR003", "CAR004"}:
+        return admin_action_response(False, "Choose CAR001 to CAR004.", 400)
     bay_num = parse_optional_int(request.form.get("bay"))
     if bay_num not in (1, 2, 3, 4):
         with lock:
@@ -6773,6 +6820,8 @@ def sim_exit():
     if USE_SERIAL:
         return ("Simulation exit disabled in hardware mode.", 403)
     vehicle_id = request.form.get("vehicle_id", "").strip().upper()
+    if vehicle_id not in {"CAR001", "CAR002", "CAR003", "CAR004"}:
+        return admin_action_response(False, "Choose CAR001 to CAR004.", 400)
     ok = prepare_exit(vehicle_id)
     return admin_action_response(ok, "Exit checkout prepared." if ok else "Exit checkout rejected: check session and checkout availability.")
 
