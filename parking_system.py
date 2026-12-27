@@ -282,6 +282,17 @@ def init_db():
             )
         """)
 
+        # Keep PIN material out of parking_sessions and dashboard snapshots.
+        conn.execute("""CREATE TABLE IF NOT EXISTS driver_passes (
+            session_id INTEGER PRIMARY KEY REFERENCES parking_sessions(session_id) ON DELETE CASCADE,
+            version TEXT NOT NULL, verifier TEXT, failures INTEGER NOT NULL DEFAULT 0,
+            blocked_until REAL NOT NULL DEFAULT 0
+        )""")
+        conn.execute("""CREATE TRIGGER IF NOT EXISTS expire_driver_pass
+            AFTER UPDATE OF session_status ON parking_sessions
+            WHEN NEW.session_status NOT IN ('ACTIVE','PAYMENT_PENDING','EXIT_AUTHORIZED')
+            BEGIN DELETE FROM driver_passes WHERE session_id=NEW.session_id; END""")
+
         # Safe migrations for existing parking.db created with earlier schemas
         cols = {row[1] for row in conn.execute("PRAGMA table_info(parking_sessions)").fetchall()}
         if "billing_time" not in cols:
@@ -968,6 +979,8 @@ def record_entry(vehicle_id: str, bay_num: int) -> bool:
                 (vehicle_id, bay_num, now_str),
             )
             sid = cur.lastrowid
+            conn.execute("INSERT INTO driver_passes(session_id, version) VALUES (?, ?)",
+                         (sid, secrets.token_hex(24)))
             conn.commit()
         except sqlite3.IntegrityError:
             with lock:
@@ -1054,6 +1067,8 @@ def handle_hardware_entry_scan(vehicle_id: str) -> bool:
                 (vehicle_id, now_str),
             )
             sid = cur.lastrowid
+            conn.execute("INSERT INTO driver_passes(session_id, version) VALUES (?, ?)",
+                         (sid, secrets.token_hex(24)))
             conn.commit()
         except sqlite3.IntegrityError:
             with lock:
@@ -1323,7 +1338,7 @@ def prepare_exit(vehicle_id: str) -> bool:
         sync_all_to_blynk(extra_updates={"V11": 0})
     return prepared
 
-def complete_payment(source="Flask Admin", expected_session_id=None) -> bool:
+def complete_payment(source="Flask Admin", expected_session_id=None, *, driver_version=None) -> bool:
     paid = False
     vid = ""
     with exit_checkout_lock:
@@ -1348,8 +1363,11 @@ def complete_payment(source="Flask Admin", expected_session_id=None) -> bool:
                        SET payment_time=?, payment_status='PAID', session_status='EXIT_AUTHORIZED'
                        WHERE session_id=?
                          AND session_status='PAYMENT_PENDING'
-                         AND payment_status='UNPAID'""",
-                    (payment_str, sid),
+                         AND payment_status='UNPAID'
+                         AND (? IS NULL OR EXISTS (
+                             SELECT 1 FROM driver_passes WHERE session_id=? AND version=?
+                             AND verifier IS NOT NULL))""",
+                    (payment_str, sid, driver_version, sid, driver_version),
                 )
                 if cur.rowcount != 1:
                     conn.rollback()
@@ -2500,7 +2518,10 @@ HTML = """
           <tbody id="sessions-tbody">
             {% for r in rows %}
             <tr>
-              <td>{{ r.session_id }}</td><td><b>{{ r.vehicle_id }}</b></td>
+              <td>{{ r.session_id }}</td><td><b>{{ r.vehicle_id }}</b>
+              {% if r.session_status in ["ACTIVE","PAYMENT_PENDING","EXIT_AUTHORIZED"] %}
+              <button type="button" class="btn btn-secondary" data-pass="{{ r.session_id }}" data-vehicle="{{ r.vehicle_id }}">Driver PIN</button>
+              {% endif %}</td>
               <td>{{ r.bay_number if r.bay_number is not none else 'Pending' }}</td>
               <td>{{ r.entry_time }}</td><td>{{ r.billing_time or '-' }}</td><td>{{ r.payment_time or '-' }}</td>
               <td>{{ r.exit_time or '-' }}</td><td>{{ r.cancelled_at or '-' }}</td>
@@ -2540,6 +2561,57 @@ HTML = """
 
   <script>
     const CSRF_TOKEN = {{ csrf_token|tojson }};
+    const passDialog = document.createElement("dialog");
+    passDialog.style.cssText = "background:#131822;color:#fff;border:1px solid #f5b800;border-radius:14px;padding:24px;max-width:min(92vw,420px)";
+    passDialog.innerHTML = '<h3></h3><p aria-live="polite" style="margin:16px 0"></p><strong style="color:#ffd23f;letter-spacing:5px;font-size:32px;display:block;margin-bottom:16px"></strong><button class="btn btn-amber" type="button">Reveal once</button> <button class="btn btn-secondary" type="button">Replace PIN</button> <button class="btn btn-secondary" type="button">Close</button>';
+    document.body.appendChild(passDialog);
+    const [revealPin, replacePin, closePin] = passDialog.querySelectorAll("button");
+    const pinMessage = passDialog.querySelector("p"), pinDigits = passDialog.querySelector("strong");
+    let pinRequest = 0, hidePinTimer;
+    function hideTicket() {
+      ++pinRequest;
+      pinDigits.textContent = "";
+      clearTimeout(hidePinTimer);
+      passDialog.close();
+    }
+    closePin.onclick = hideTicket;
+    passDialog.oncancel = hideTicket;
+    window.addEventListener("pagehide", hideTicket);
+    document.addEventListener("visibilitychange", () => { if (document.hidden) hideTicket(); });
+    document.getElementById("sessions-tbody").addEventListener("click", event => {
+      const trigger = event.target.closest("[data-pass]");
+      if (!trigger) return;
+      const sid = trigger.dataset.pass;
+      passDialog.querySelector("h3").textContent = trigger.dataset.vehicle + " · Session " + sid;
+      pinMessage.textContent = "Reveal the PIN privately for this driver. Replace a lost PIN to revoke earlier access.";
+      revealPin.disabled = replacePin.disabled = false;
+      passDialog.showModal();
+      async function issue(action) {
+        if (action === "replace" && !confirm("Replace the PIN and revoke existing driver access?")) return;
+        const seq = ++pinRequest;
+        revealPin.disabled = replacePin.disabled = true;
+        try {
+          const response = await fetch("/api/admin/pass/" + sid + "/" + action, {
+            method:"POST", headers:{"X-CSRF-Token":CSRF_TOKEN}, cache:"no-store"
+          });
+          if (response.status === 401) return window.location.assign("/admin/login");
+          const data = await response.json();
+          if (seq !== pinRequest) return;
+          if (!response.ok) {
+            pinMessage.textContent = data.error || "Unable to issue PIN.";
+            replacePin.disabled = false;
+            return;
+          }
+          pinMessage.textContent = "Give this PIN to the driver now. It disappears in 30 seconds.";
+          pinDigits.textContent = data.pin;
+          hidePinTimer = setTimeout(hideTicket, 30000);
+        } catch {
+          if (seq === pinRequest) pinMessage.textContent = "Request interrupted. Close and reopen to check issuance.";
+        }
+      }
+      revealPin.onclick = () => issue("reveal");
+      replacePin.onclick = () => issue("replace");
+    });
     let serverOffsetMs = {{ server_now_ms }} - Date.now();
     let minPerSec = {{ 6.0 if demo else (1.0 / 60.0) }};
     let pollInFlight = false;
@@ -3245,7 +3317,10 @@ HTML = """
         const bayTxt = (r.bay_number !== null && r.bay_number !== undefined) ? String(r.bay_number) : "Pending";
         const dur = r.session_status === "ACTIVE" ? '<span class="live-dur" data-entry-ms="' + Number(r.entry_ms || 0) + '">calculating...</span>' : fmt(r.duration_minutes, 1);
         const stCls = "badge st-" + String(r.session_status || "").replace(/[^A-Z0-9_]/g, "");
-        return "<tr><td>" + esc(r.session_id) + "</td><td><b>" + esc(r.vehicle_id) + "</b></td><td>" + esc(bayTxt) + "</td><td>" + esc(r.entry_time) + "</td><td>" + esc(r.billing_time || "-") + "</td><td>" + esc(r.payment_time || "-") + "</td><td>" + esc(r.exit_time || "-") + "</td><td>" + esc(r.cancelled_at || "-") + "</td><td>" + dur + "</td><td>" + fmt(r.parking_fee, 2) + "</td><td>" + esc(r.payment_status) + '</td><td><span class="' + stCls + '">' + esc(r.session_status) + "</span></td></tr>";
+        return "<tr><td>" + esc(r.session_id) + "</td><td><b>" + esc(r.vehicle_id) + "</b>" +
+          (["ACTIVE","PAYMENT_PENDING","EXIT_AUTHORIZED"].includes(r.session_status)
+            ? ' <button type="button" class="btn btn-secondary" data-pass="' + Number(r.session_id) + '" data-vehicle="' + esc(r.vehicle_id) + '">Driver PIN</button>' : "") +
+          "</td><td>" + esc(bayTxt) + "</td><td>" + esc(r.entry_time) + "</td><td>" + esc(r.billing_time || "-") + "</td><td>" + esc(r.payment_time || "-") + "</td><td>" + esc(r.exit_time || "-") + "</td><td>" + esc(r.cancelled_at || "-") + "</td><td>" + dur + "</td><td>" + fmt(r.parking_fee, 2) + "</td><td>" + esc(r.payment_status) + '</td><td><span class="' + stCls + '">' + esc(r.session_status) + "</span></td></tr>";
       }).join("");
       document.getElementById("ai-tbody").innerHTML = (data.ai_rows || []).map(a => {
         const act = (a.actual_bays !== null && a.actual_bays !== undefined) ? esc(a.actual_bays) + "/4 (" + fmt(a.actual_occ_pct, 1) + "%)" : "-";
@@ -5737,7 +5812,7 @@ MY_PARKING_HTML = """
   <main class="wrap wrap-narrow">
     <div class="page-head anim-in delay-1">
       <h2>My Parking <span>Pass</span></h2>
-      <p>Enter your vehicle ID to view your parking pass, checkout fee, and simulated payment status.</p>
+      <p>Enter your vehicle ID and the six-digit PIN issued by the administrator.</p>
       <p class="muted" style="margin-top:6px;">The gate camera prepares the exit checkout separately. Pay Now appears here only after your session changes to PAYMENT_PENDING.</p>
       <div class="hazard-line" aria-hidden="true"></div>
     </div>
@@ -5751,9 +5826,14 @@ MY_PARKING_HTML = """
         <label for="vid">Vehicle ID</label>
         <div class="lookup-row">
           <input id="vid" placeholder="CAR001 to CAR004" autocomplete="off" autocapitalize="characters">
-          <button id="lookup" class="btn" type="submit">Find session</button>
+        </div>
+        <label for="driver-pin" style="display:block;margin-top:14px">Parking PIN</label>
+        <div class="lookup-row">
+          <input id="driver-pin" type="password" autocomplete="off" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" placeholder="Six digits" required>
+          <button id="lookup" class="btn" type="submit">Access pass</button>
         </div>
       </form>
+      <button id="lock-pass" type="button" class="btn" hidden>Lock pass</button>
       <div id="result" aria-live="polite"></div>
     </section>
   </main>
@@ -5845,10 +5925,13 @@ MY_PARKING_HTML = """
         if (id !== currentId) return;
         if (!r.ok) {
           stopPolling();
-          renderMessage(d.error || "No session found.", "error");
+          showAccess(false);
+          currentId = "";
+          renderMessage("Pass unavailable. If your session is still open, enter your current PIN.", "error");
           return;
         }
 
+        showAccess(true);
         const st = d.session_status || "";
         const ticket = document.createElement("div");
         ticket.className = "ticket";
@@ -6015,14 +6098,55 @@ MY_PARKING_HTML = """
       }
     }
 
-    document.getElementById("lookup-form").addEventListener("submit", e => {
+    const lookup = document.getElementById("lookup-form");
+    const lockPass = document.getElementById("lock-pass");
+    const pinInput = document.getElementById("driver-pin");
+    function showAccess(open) {
+      lookup.hidden = open;
+      lockPass.hidden = !open;
+      lockPass.style.display = open ? "inline-flex" : "none";
+    }
+    async function passRequest(path, data) {
+      return fetch("/api/driver/" + path, {method:"POST", cache:"no-store",
+        headers:{"Content-Type":"application/json","X-CSRF-Token":csrfToken},
+        body:JSON.stringify(data)});
+    }
+    lookup.addEventListener("submit", async e => {
       e.preventDefault();
-      stopPolling();
-      const input = document.getElementById("vid");
-      currentId = input.value.trim().toUpperCase();
-      input.value = currentId;
-      fetchSession(currentId, false);
+      const button = document.getElementById("lookup");
+      if (button.disabled) return;
+      const id = document.getElementById("vid").value.trim().toUpperCase();
+      const pin = pinInput.value;
+      pinInput.value = "";
+      button.disabled = true;
+      try {
+        const r = await passRequest("unlock", {vehicle_id:id, pin});
+        if (!r.ok) {
+          renderMessage(r.status === 400 ? "Refresh this page and try again." :
+            "Check your ID and PIN. After five failed attempts, wait five minutes or ask the administrator.", "error");
+          return;
+        }
+        currentId = id;
+        showAccess(true);
+        await fetchSession(id, false);
+      } catch { renderMessage("Unable to connect. Try again.", "error"); }
+      finally { button.disabled = false; }
     });
+    lockPass.onclick = async () => {
+      stopPolling();
+      currentId = "";
+      renderMessage("Locking pass…", "note");
+      try {
+        const r = await passRequest("lock", {});
+        if (!r.ok) throw Error();
+        showAccess(false);
+        renderMessage("Pass locked.", "note");
+      } catch { renderMessage("Lock failed. Retry or reload the page.", "error"); }
+    };
+    currentId = {{ resume_vehicle|tojson }};
+    showAccess(Boolean(currentId));
+    if (currentId) fetchSession(currentId, false);
+    window.addEventListener("pageshow", e => { if (e.persisted) location.reload(); });
 
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && currentId && pollTimer) fetchSession(currentId, true);
@@ -6052,11 +6176,7 @@ def render_cached_template(cache_key, source, **context):
 def index():
     with lock:
         initial_bays = list(state["bays"])
-    initial_vehicle_by_bay = {}
-    for row in get_sessions():
-        bay = row.get("bay_number")
-        if bay in (1, 2, 3, 4) and row.get("session_status") in OPEN_STATES:
-            initial_vehicle_by_bay[str(bay)] = row.get("vehicle_id", "")
+    initial_vehicle_by_bay = {}  # Public deck shows occupancy only.
     return render_cached_template(
         "driver_home", DRIVER_HOME_HTML,
         lambo_svg=LAMBO_SVG_HTML,
@@ -6070,7 +6190,10 @@ def driver_scan_page():
 
 @app.route("/my-parking", methods=["GET"])
 def my_parking_page():
-    return render_cached_template("my_parking_page", MY_PARKING_HTML, csrf_token=csrf_token_value())
+    grant = session.get("driver_pass")
+    resume = grant[0] if grant and time.time() < grant[3] else ""
+    return admin_no_store(render_cached_template("my_parking_page", MY_PARKING_HTML,
+                          csrf_token=csrf_token_value(), resume_vehicle=resume))
 
 @app.route("/api/status", methods=["GET"])
 def api_status():
@@ -6090,28 +6213,7 @@ def api_status():
             "ai_note": state["ai_clamped_note"],
         }
 
-    vehicle_by_bay = {}
-    conn = get_conn()
-    try:
-        rows = conn.execute(
-            """SELECT vehicle_id, bay_number
-               FROM parking_sessions
-               WHERE bay_number BETWEEN 1 AND 4
-                 AND session_status IN (?, ?, ?)
-               ORDER BY session_id DESC LIMIT 4""",
-            OPEN_STATES,
-        ).fetchall()
-        for row in rows:
-            bay = row["bay_number"]
-            if bay in (1, 2, 3, 4) and str(bay) not in vehicle_by_bay:
-                vehicle_by_bay[str(bay)] = row["vehicle_id"]
-    except sqlite3.Error as exc:
-        app.logger.exception("Driver /api/status database query failed")
-        return jsonify({"error": "Parking status is temporarily unavailable."}), 503
-    finally:
-        conn.close()
-
-    data["vehicles_by_bay"] = vehicle_by_bay
+    data["vehicles_by_bay"] = {}
     response = jsonify(data)
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return response
@@ -6138,23 +6240,125 @@ def api_ai_forecast_history():
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return response
 
+DRIVER_ACCESS_SECONDS = 1800
+PIN_LIMIT = 5
+PIN_COOLDOWN = 300
+
+
+def _pin_mac(sid, version, purpose):
+    # The server secret stays separate from SQLite. Never return the verifier.
+    message = f"driver-pass:{sid}:{version}:{purpose}".encode()
+    return hmac.digest(app.secret_key.encode(), message, "sha256").hex()
+
+
+def _ticket_pin(sid, version):
+    # A random per-entry version plus a server secret lets us display once,
+    # without persisting the six digits or exposing them to polling endpoints.
+    number = int(_pin_mac(sid, version, "issue"), 16) % 1000000
+    return f"{number:06d}"
+
+
+@app.post("/api/admin/pass/<int:sid>/<action>")
+@admin_required
+def issue_driver_pass(sid, action):
+    if action not in ("reveal", "replace") or not 0 < sid < 2**63:
+        return jsonify(error="Invalid ticket request."), 400
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("""SELECT p.vehicle_id, d.version, d.verifier
+            FROM parking_sessions p LEFT JOIN driver_passes d USING(session_id)
+            WHERE p.session_id=? AND p.session_status IN (?, ?, ?)""",
+            (sid, *OPEN_STATES)).fetchone()
+        if not row:
+            return jsonify(error="This session is no longer open."), 409
+        if action == "reveal" and row["verifier"]:
+            return jsonify(error="Already issued. Use Replace PIN if lost."), 409
+        version = row["version"] or secrets.token_hex(24)
+        if action == "replace":
+            version = secrets.token_hex(24)
+            while row["verifier"] and hmac.compare_digest(
+                    _pin_mac(sid, row["version"], _ticket_pin(sid, version)), row["verifier"]):
+                version = secrets.token_hex(24)
+        pin = _ticket_pin(sid, version)
+        version = secrets.token_hex(24)  # Discard the issuance seed after display.
+        conn.execute("""INSERT OR REPLACE INTO driver_passes(session_id, version, verifier)
+                        VALUES (?, ?, ?)""", (sid, version, _pin_mac(sid, version, pin)))
+        conn.commit()
+        return jsonify(vehicle_id=row["vehicle_id"], session_id=sid, pin=pin)
+    finally:
+        conn.close()
+
+
+def _driver_error():
+    return admin_no_store((jsonify(error="Access unavailable. Check your vehicle ID and PIN or ask the administrator."), 403))
+
+
+@app.post("/api/driver/unlock")
+def driver_unlock():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _driver_error()
+    vid, pin = data.get("vehicle_id"), data.get("pin")
+    if not isinstance(vid, str) or not isinstance(pin, str) or len(pin) != 6 or not pin.isascii() or not pin.isdigit():
+        return _driver_error()
+    vid = vid.strip().upper()
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("""SELECT d.* FROM driver_passes d JOIN parking_sessions p USING(session_id)
+            WHERE p.vehicle_id=? AND p.session_status IN (?, ?, ?)""", (vid, *OPEN_STATES)).fetchone()
+        now = time.time()
+        if not row or not row["verifier"] or now < row["blocked_until"]:
+            return _driver_error()
+        sid, version = row["session_id"], row["version"]
+        if not hmac.compare_digest(row["verifier"], _pin_mac(sid, version, pin)):
+            count = row["failures"] + 1
+            blocked = count >= PIN_LIMIT
+            conn.execute("UPDATE driver_passes SET failures=?, blocked_until=? WHERE session_id=?",
+                         (0 if blocked else count, now + PIN_COOLDOWN if blocked else 0, sid))
+            conn.commit()
+            return _driver_error()
+        conn.execute("UPDATE driver_passes SET failures=0, blocked_until=0 WHERE session_id=?", (sid,))
+        conn.commit()
+        session["driver_pass"] = [vid, sid, version, now + DRIVER_ACCESS_SECONDS]
+        return admin_no_store(jsonify(success=True))
+    finally:
+        conn.close()
+
+
+@app.post("/api/driver/lock")
+def driver_lock():
+    session.pop("driver_pass", None)
+    return admin_no_store(jsonify(success=True))
+
+
+def _driver_grant(vid):
+    grant = session.get("driver_pass")
+    if grant and grant[0] == vid and time.time() < grant[3]:
+        return grant
+    return None
+
+
 @app.route("/api/session/<vehicle_id>", methods=["GET"])
 def api_vehicle_session(vehicle_id):
     vehicle_id = vehicle_id.strip().upper()
     if vehicle_id not in {"CAR001", "CAR002", "CAR003", "CAR004"}:
         return jsonify({"error": "Invalid vehicle ID. Use CAR001-CAR004."}), 400
+    grant = _driver_grant(vehicle_id)
+    if not grant:
+        return _driver_error()
     conn = get_conn()
     try:
-        row = conn.execute(
-            """SELECT session_id, vehicle_id, bay_number, entry_time, billing_time, payment_time,
-                      exit_time, duration_minutes, parking_fee, payment_status, session_status
-               FROM parking_sessions WHERE vehicle_id=?
-               ORDER BY session_id DESC LIMIT 1""", (vehicle_id,)
-        ).fetchone()
+        row = conn.execute("""SELECT p.session_id, vehicle_id, bay_number, entry_time, billing_time,
+            payment_time, exit_time, duration_minutes, parking_fee, payment_status, session_status
+            FROM parking_sessions p JOIN driver_passes d USING(session_id)
+            WHERE vehicle_id=? AND p.session_id=? AND d.version=? AND d.verifier IS NOT NULL
+            AND session_status IN (?, ?, ?)""", (vehicle_id, grant[1], grant[2], *OPEN_STATES)).fetchone()
     finally:
         conn.close()
     if row is None:
-        return jsonify({"error": "No parking record found for this vehicle."}), 404
+        return _driver_error()
     result = dict(row)
     # Do not expose a live fee estimate that differs from the backend's checkout billing.
     response = jsonify(result)
@@ -6174,14 +6378,18 @@ def api_driver_payment(vehicle_id):
     sid = parse_optional_int(payload.get("session_id"))
     if sid is None:
         return jsonify({"error": "A valid session ID is required."}), 400
+    grant = _driver_grant(vehicle_id)
+    if not grant or grant[1] != sid:
+        return _driver_error()
 
     conn = get_conn()
     try:
         row = conn.execute(
             """SELECT session_id, vehicle_id, payment_status, session_status
                FROM parking_sessions
-               WHERE session_id=? AND vehicle_id=?""",
-            (sid, vehicle_id),
+               WHERE session_id=? AND vehicle_id=?
+               AND EXISTS (SELECT 1 FROM driver_passes WHERE session_id=? AND version=? AND verifier IS NOT NULL)""",
+            (sid, vehicle_id, sid, grant[2]),
         ).fetchone()
     except sqlite3.Error:
         app.logger.exception("Driver payment validation query failed")
@@ -6190,7 +6398,7 @@ def api_driver_payment(vehicle_id):
         conn.close()
 
     if row is None:
-        return jsonify({"error": "This session does not belong to the selected vehicle."}), 404
+        return _driver_error()
     if row["session_status"] != "PAYMENT_PENDING" or row["payment_status"] != "UNPAID":
         return jsonify({"error": "This session is not awaiting payment. Refresh the parking pass."}), 409
 
@@ -6200,7 +6408,7 @@ def api_driver_payment(vehicle_id):
     if not pe or pe.get("session_id") != sid or pe.get("vehicle_id") != vehicle_id:
         return jsonify({"error": "This vehicle is not the active checkout. Refresh and try again."}), 409
 
-    paid = complete_payment(source="Driver Portal", expected_session_id=sid)
+    paid = complete_payment(source="Driver Portal", expected_session_id=sid, driver_version=grant[2])
     if not paid:
         return jsonify({"error": "Payment was not confirmed. The checkout may have changed; refresh the pass."}), 409
 
