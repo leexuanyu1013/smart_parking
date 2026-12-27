@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import requests
-from flask import Flask, redirect, render_template_string, request, url_for, jsonify, session
+from flask import Flask, redirect, render_template_string, request, url_for, jsonify, session, make_response
 
 # ==================== CONFIGURATION ====================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -108,6 +108,72 @@ app.config.update(
 )
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 
+# Phase 3D.1: one Waitress process, shared by all of its request threads.
+ADMIN_LOGIN_MAX_FAILURES = 5
+ADMIN_LOGIN_WINDOW_SEC = 300
+ADMIN_LOGIN_COOLDOWN_SEC = 300
+ADMIN_LOGIN_MAX_CLIENTS = 1024
+ADMIN_SESSION_MAX_SEC = 30 * 60
+_admin_login_lock = threading.Lock()
+_admin_login_failures = {}  # remote address -> (failure count, monotonic deadline)
+
+
+def _admin_session_now():
+    return time.time()
+
+
+def _admin_login_now():
+    return time.monotonic()
+
+
+def check_admin_password(password):
+    """Atomically check and throttle valid-CSRF login attempts.
+
+    Do not trust raw forwarded headers; remote_addr is adjusted only by the
+    explicitly configured ProxyFix. Refuse new clients if the bounded table
+    fills rather than evicting someone else's active throttle entry.
+    """
+    if not ADMIN_PASSWORD:
+        return "unconfigured", 0
+    client = request.remote_addr or "unknown"
+    with _admin_login_lock:
+        now = _admin_login_now()
+        expired = [key for key, (_, until) in _admin_login_failures.items() if until <= now]
+        for key in expired:
+            del _admin_login_failures[key]
+        failures, until = _admin_login_failures.get(client, (0, now + ADMIN_LOGIN_WINDOW_SEC))
+        if failures >= ADMIN_LOGIN_MAX_FAILURES:
+            return "throttled", max(1, math.ceil(until - now))
+        if client not in _admin_login_failures and len(_admin_login_failures) >= ADMIN_LOGIN_MAX_CLIENTS:
+            earliest = min(deadline for _, deadline in _admin_login_failures.values())
+            return "throttled", max(1, math.ceil(earliest - now))
+        if hmac.compare_digest(password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")):
+            _admin_login_failures.pop(client, None)
+            return "accepted", 0
+        failures += 1
+        if failures >= ADMIN_LOGIN_MAX_FAILURES:
+            _admin_login_failures[client] = (failures, now + ADMIN_LOGIN_COOLDOWN_SEC)
+            return "throttled", ADMIN_LOGIN_COOLDOWN_SEC
+        _admin_login_failures[client] = (failures, until)
+        return "incorrect", 0
+
+
+def admin_session_valid():
+    if session.get("is_admin") is not True:
+        return False
+    issued = session.get("admin_authenticated_at")
+    now = _admin_session_now()
+    if type(issued) not in (int, float) or not (0 <= now - issued < ADMIN_SESSION_MAX_SEC):
+        session.clear()
+        return False
+    return True
+
+
+def admin_no_store(result):
+    response = make_response(result)
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return response
+
 def csrf_token_value():
     token = session.get("_csrf_token")
     if not token:
@@ -137,10 +203,11 @@ def protect_post_requests_with_csrf():
 def admin_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
-        if not session.get("is_admin"):
-            return redirect(url_for("admin_login"))
-        session.permanent = True
-        return view(*args, **kwargs)
+        if not admin_session_valid():
+            if request.path.startswith("/api/") or request.headers.get("X-Requested-With") == "XMLHttpRequest":
+                return admin_no_store((jsonify({"error": "Admin authentication required. Log in again."}), 401))
+            return admin_no_store(redirect(url_for("admin_login")))
+        return admin_no_store(view(*args, **kwargs))
     return wrapped
 
 lock = threading.Lock()
@@ -3246,8 +3313,8 @@ HTML = """
           cache: "no-store", redirect: "follow",
           headers: { "X-Requested-With": "XMLHttpRequest", "Accept": "application/json" }
         });
-        if (response.redirected && response.url.includes("/admin/login")) {
-          window.location.assign(response.url);
+        if (response.status === 401 || (response.redirected && response.url.includes("/admin/login"))) {
+          window.location.assign("/admin/login");
           return;
         }
         const ct = (response.headers.get("content-type") || "").toLowerCase();
@@ -6153,19 +6220,27 @@ def api_driver_payment(vehicle_id):
 @app.route("/admin/login", methods=["GET", "POST"])
 def admin_login():
     error = ""
+    status = 200
+    retry_after = 0
     if request.method == "POST":
-        password = request.form.get("password", "")
-        if not ADMIN_PASSWORD:
-            error = "Admin password is not configured. Set the ADMIN_PASSWORD environment variable first."
-        elif hmac.compare_digest(password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")):
+        outcome, retry_after = check_admin_password(request.form.get("password", ""))
+        if outcome == "unconfigured":
+            error = "Admin login is temporarily unavailable."
+            status = 503
+        elif outcome == "accepted":
             session.clear()
             session.permanent = True
             session["is_admin"] = True
+            session["admin_authenticated_at"] = _admin_session_now()
             csrf_token_value()
-            return redirect(url_for("admin_dashboard"))
+            return admin_no_store(redirect(url_for("admin_dashboard")))
+        elif outcome == "throttled":
+            error = f"Too many login attempts. Try again in {retry_after} seconds."
+            status = 429
         else:
             error = "Incorrect password."
-    return render_template_string("""
+            status = 401
+    html = render_template_string("""
 <!doctype html>
 <html lang="en">
 <head>
@@ -6346,6 +6421,10 @@ def admin_login():
 </body>
 </html>
     """, error=error, csrf_token=csrf_token_value(), lambo_svg=LAMBO_SVG_HTML)
+    response = admin_no_store((html, status))
+    if retry_after:
+        response.headers["Retry-After"] = str(retry_after)
+    return response
 
 @app.route("/admin/logout", methods=["POST"])
 @admin_required
