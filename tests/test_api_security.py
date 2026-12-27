@@ -64,17 +64,27 @@ class ApiSecurityTests(IsolatedParking, unittest.TestCase):
 
     def test_payment_requires_valid_session_and_matching_vehicle(self):
         sid = self.prepare_checkout()
-        self.session()
+        self.session(admin=True)
+        pin = self.post_admin(f"/api/admin/pass/{sid}/reveal").json["pin"]
+        with self.client.session_transaction() as browser:
+            browser.pop("is_admin")
+        self.assertEqual(self.client.post("/api/driver/unlock", headers=self.ajax,
+                         json={"vehicle_id":"CAR001", "pin":pin}).status_code, 200)
         for data in ({}, {"session_id": "invalid"}):
             self.assertEqual(self.client.post("/api/payment/CAR001", json=data, headers=self.ajax).status_code, 400)
-        self.assertEqual(self.client.post("/api/payment/CAR002", json={"session_id": sid}, headers=self.ajax).status_code, 404)
-        self.assertEqual(self.client.post("/api/payment/CAR001", json={"session_id": sid+99}, headers=self.ajax).status_code, 404)
+        self.assertEqual(self.client.post("/api/payment/CAR002", json={"session_id": sid}, headers=self.ajax).status_code, 403)
+        self.assertEqual(self.client.post("/api/payment/CAR001", json={"session_id": sid+99}, headers=self.ajax).status_code, 403)
         self.assertEqual(self.row(sid)["payment_status"], "UNPAID")
         self.mock_send.assert_not_called()
 
     def test_driver_payment_success_then_replay_rejected(self):
         sid = self.prepare_checkout()
-        self.session()
+        self.session(admin=True)
+        pin = self.post_admin(f"/api/admin/pass/{sid}/reveal").json["pin"]
+        with self.client.session_transaction() as browser:
+            browser.pop("is_admin")
+        self.assertEqual(self.client.post("/api/driver/unlock", headers=self.ajax,
+                         json={"vehicle_id":"CAR001", "pin":pin}).status_code, 200)
         r = self.client.post("/api/payment/CAR001", json={"session_id": sid}, headers=self.ajax)
         self.assertEqual(r.status_code, 200)
         self.assertTrue(r.json["success"])
