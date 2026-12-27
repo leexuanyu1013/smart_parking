@@ -38,6 +38,7 @@ smart_parking/
 ├── requirements.txt
 ├── tests/
 │   ├── test_baseline.py
+│   ├── test_occupancy_history.py
 │   ├── test_parking_workflow.py
 │   ├── test_concurrency.py
 │   ├── test_recovery.py
@@ -237,6 +238,30 @@ The application reads its Blynk device token from the `BLYNK_TOKEN` environment 
 The application creates/uses `parking.db` in the project directory. SQLite database files and journal/WAL files are intentionally ignored by Git because they contain local runtime state. Back up the database before testing migrations or making schema changes. `parking_backup.db` is also a local backup name and is not tracked.
 
 Do not commit a live database containing vehicle/session information. Use synthetic or sanitized data when sharing examples.
+
+## Phase 5B occupancy history
+
+Back up your local database before first startup. Initialization adds the SQLite
+`occupancy_history` table. Every forecast cycle (about 15 seconds), the app stores
+a source, timestamp and occupied bay count. It prunes observations older than seven
+days for the active source. Simulation and serial observations stay separate.
+Recent samples survive restarts. Accelerated billing and the simulated hour do
+not advance this clock.
+
+The public and admin status responses expose `ai_history_status`. The dashboard
+shows how the model's occupancy-change input was obtained.
+
+- **WARMING UP** uses zero change while there is no suitable observation.
+- **ESTIMATED** uses an observation aged 20 minutes to under 29 minutes 30 seconds.
+- **READY** uses an observation within 30 seconds of 30 minutes ago.
+- **UNAVAILABLE** indicates a database error or missing or stale sensor data.
+  Simulation falls back to zero change on storage errors. Serial forecasts wait
+  for accessible history storage and a synchronized sensor update within five seconds.
+
+The closest eligible sample to 30 minutes ago wins. The app divides the change in
+occupied bays by four, scales it to 30 minutes using elapsed seconds, and applies
+the loaded model's input bounds. Readiness describes data availability, not
+forecast accuracy. Both original model files remain unchanged.
 
 ## Validation commands
 
