@@ -263,6 +263,8 @@ state = {
     "ai_clamped_note": "",
     "sim_hour": None,             # None = real laptop clock
     "ai_debug": "Waiting for prediction...",
+    "ai_history_status": "WARMING UP",
+    "last_sensor_at": None,
     "pending_entry": None,        # {"session_id", "vehicle_id", "baseline_bays", "created_ts",
                                   #  "ambiguous", "assigning", "gate_cmd_accepted", "ack_status"}
     "pending_exit": None,         # {"session_id", "vehicle_id", "bay", "duration_str", "fee"}
@@ -449,6 +451,12 @@ def init_db():
                 evaluated_at TEXT
             )
         """)
+        conn.execute("""CREATE TABLE IF NOT EXISTS occupancy_history (
+            source TEXT NOT NULL,
+            observed_at INTEGER NOT NULL,
+            occupied_bays INTEGER NOT NULL CHECK (occupied_bays BETWEEN 0 AND 4),
+            PRIMARY KEY (source, observed_at)
+        ) WITHOUT ROWID""")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_predictions_pending_due ON ai_predictions(evaluated_at, predicted_at) WHERE evaluated_at IS NULL")
         conn.commit()
     finally:
@@ -673,30 +681,63 @@ def get_recent_ai_predictions(limit=8):
         conn.close()
 
 # ==================== AI PREDICTION (STAGE 2, ADVISORY ONLY) ====================
-def get_live_rates_from_db():
-    window_min = 3.0 if DEMO_TIME_SCALE else 10.0
-    cutoff = (datetime.now() - timedelta(minutes=window_min)).strftime("%Y-%m-%d %H:%M:%S")
+HISTORY_RETENTION = 7 * 86400
+HISTORY_TARGET = 30 * 60
+HISTORY_TOLERANCE = 30
+HISTORY_MINIMUM = 20 * 60  # Minimum previous interval accepted by train_ai.py.
 
-    conn = get_conn()
+
+def occupancy_source():
+    return "serial" if USE_SERIAL else "simulation"
+
+
+def history_feature(occupied, observed_at, *, record=False):
+    """Return raw 30-minute change, history status and sample age in seconds."""
+    source = occupancy_source()
+    target = observed_at - HISTORY_TARGET
+    conn = None
     try:
-        arrivals = conn.execute(
-            """SELECT COUNT(*) FROM parking_sessions
-               WHERE session_status != 'CANCELLED'
-                 AND bay_number IS NOT NULL
-                 AND entry_time >= ?""",
-            (cutoff,),
-        ).fetchone()[0]
-        departures = conn.execute(
-            """SELECT COUNT(*) FROM parking_sessions
-               WHERE session_status='COMPLETED' AND exit_time IS NOT NULL AND exit_time >= ?""",
-            (cutoff,),
-        ).fetchone()[0]
+        conn = get_conn()
+        if record:
+            conn.execute("INSERT OR IGNORE INTO occupancy_history VALUES (?, ?, ?)",
+                         (source, observed_at, occupied))
+            conn.execute("DELETE FROM occupancy_history WHERE source=? AND observed_at < ?",
+                         (source, observed_at - HISTORY_RETENTION))
+            conn.commit()
+        row = conn.execute("""SELECT observed_at, occupied_bays FROM occupancy_history
+            WHERE source=? AND observed_at BETWEEN ? AND ?
+            ORDER BY ABS(observed_at - ?), observed_at DESC LIMIT 1""",
+            (source, target - HISTORY_TOLERANCE, observed_at - HISTORY_MINIMUM, target)).fetchone()
+    except sqlite3.Error:
+        app.logger.exception("Occupancy history unavailable")
+        return 0.0, "UNAVAILABLE", None
     finally:
-        conn.close()
-    return round(arrivals / window_min, 3), round(departures / window_min, 3)
+        if conn is not None:
+            conn.close()
+    if row is None:
+        return 0.0, "WARMING UP", None
+    age = observed_at - row["observed_at"]
+    status = "READY" if abs(age - HISTORY_TARGET) <= HISTORY_TOLERANCE else "ESTIMATED"
+    return (occupied - row["occupied_bays"]) / 4.0 * HISTORY_TARGET / age, status, age
 
-def predict_ai_risk(occupied: int, sim_hour, log_pred=True):
+
+def forecast_snapshot(record=False):
+    with lock:
+        bays = list(state["bays"])
+        hour = state["sim_hour"]
+        sensor = state["last_sensor_at"]
+        fresh = not USE_SERIAL or (state["hw_synced"] and sensor is not None
+                                   and time.monotonic() - sensor <= 5)
+        observed_at = int(time.time())
+    history = (history_feature(bays.count(1), observed_at, record=record)
+               if fresh else (0.0, "UNAVAILABLE", None))
+    return bays, hour, history
+
+
+def predict_ai_risk(occupied: int, sim_hour, log_pred=True, *, history=None):
     """Stage 2: 30-min Random Forest Regressor (delta) + Random Forest Classifier."""
+    if USE_SERIAL and history and history[1] == "UNAVAILABLE":
+        return "AI WAITING", None, None, None, "Waiting for fresh sensor data and history storage.", ""
     if ai_bundle is None:
         if ai_load_status == "LOADING" or ai_load_status == "NOT_STARTED":
             return "AI LOADING", None, None, None, "The 30-minute model is loading in the background.", ""
@@ -710,8 +751,7 @@ def predict_ai_risk(occupied: int, sim_hour, log_pred=True):
     c_min, c_max = ai_bundle.get("change_bounds", [-0.25, 0.25])
 
     occ_rate_now = occupied / 4.0
-    arr_rate, dep_rate = get_live_rates_from_db()
-    raw_change_30m = ((arr_rate - dep_rate) / 4.0) * 30.0
+    raw_change_30m, _, age = history or history_feature(occupied, int(time.time()))
     change_30m = float(np.clip(raw_change_30m, c_min, c_max))
 
     now = datetime.now()
@@ -742,9 +782,10 @@ def predict_ai_risk(occupied: int, sim_hour, log_pred=True):
             f"Note: hour {raw_hour:.1f} clamped to dataset daytime range {h_min:.1f}-{h_max:.1f}."
             if hour_clamped else ""
         )
+        interval = f"{age / 60:.2f} min" if age else "neutral fallback"
         debug_text = (
             f"occ={occupied}/4 ({occ_rate_now*100:.0f}%), d30={change_30m:+.2f}, "
-            f"arr={arr_rate}/m, dep={dep_rate}/m, h={eff_hour:.1f}, day={day} "
+            f"raw={raw_change_30m:+.3f} ({interval}), h={eff_hour:.1f}, day={day} "
             f"-> +{horizon_min}m: {pred_bays:.2f}/4 ({pred_occ_pct:.1f}%), "
             f"P(>={int(threshold*100)}%)={prob_full:.1f}% [{risk}]"
         )
@@ -815,13 +856,10 @@ _sync_worker_started = False
 
 def _perform_sync_once(extra_updates=None, log_pred=False):
     """Build a fresh AI/Blynk snapshot away from Flask and serial hot paths."""
-    with lock:
-        bays = list(state["bays"])
-        sim_hour = state["sim_hour"]
-
+    bays, sim_hour, history = forecast_snapshot()
     occupied = bays.count(1)
     risk, pred_occ_pct, pred_bays, full_prob, debug_text, clamp_note = predict_ai_risk(
-        occupied, sim_hour, log_pred=log_pred
+        occupied, sim_hour, log_pred=log_pred, history=history
     )
 
     payload = None
@@ -832,6 +870,7 @@ def _perform_sync_once(extra_updates=None, log_pred=False):
             state["pred_occ_pct"] = pred_occ_pct
             state["pred_bays"] = pred_bays
             state["fullness_prob"] = full_prob
+            state["ai_history_status"] = history[1]
             state["ai_debug"] = debug_text
             state["ai_clamped_note"] = clamp_note
 
@@ -1624,6 +1663,7 @@ def parse_serial_line(raw: str):
         state["prev_ir1"] = ir1
         state["prev_ir2"] = ir2
         state["hw_synced"] = True
+        state["last_sensor_at"] = time.monotonic()
         if not was_synced:
             need_sync = True
 
@@ -1699,25 +1739,23 @@ def parse_serial_line(raw: str):
         sync_all_to_blynk()
 
 # ==================== BACKGROUND THREADS ====================
+def refresh_forecast():
+    # Collect observations even while the model is loading or missing.
+    bays, sim_hour, history = forecast_snapshot(record=True)
+    result = predict_ai_risk(bays.count(1), sim_hour, log_pred=True, history=history)
+    with lock:
+        if state["bays"] == bays and state["sim_hour"] == sim_hour:
+            state["ai_history_status"] = history[1]
+            (state["ai_risk"], state["pred_occ_pct"], state["pred_bays"],
+             state["fullness_prob"], state["ai_debug"], state["ai_clamped_note"]) = result
+
+
 def ai_forecast_loop():
     """Refresh/log one advisory forecast every 15 seconds and evaluate due rows."""
     last_eval = 0.0
     while True:
         try:
-            if ai_bundle is not None:
-                with lock:
-                    occupied = state["bays"].count(1)
-                    sim_hour = state["sim_hour"]
-                risk, pred_pct, pred_bays, full_prob, debug_text, clamp_note = predict_ai_risk(
-                    occupied, sim_hour, log_pred=True
-                )
-                with lock:
-                    state["ai_risk"] = risk
-                    state["pred_occ_pct"] = pred_pct
-                    state["pred_bays"] = pred_bays
-                    state["fullness_prob"] = full_prob
-                    state["ai_debug"] = debug_text
-                    state["ai_clamped_note"] = clamp_note
+            refresh_forecast()
 
             now_mono = time.monotonic()
             if now_mono - last_eval >= AI_EVALUATION_INTERVAL_SEC:
@@ -2417,7 +2455,7 @@ HTML = """
             | <b>P(&ge;80% Full):</b> {{ '%.1f'|format(state.fullness_prob) }}%
             | <b>Risk:</b> {{ state.ai_risk }}
           {% else %}{{ state.ai_risk }}{% endif %}</div>
-          <div>{{ state.ai_debug }}</div>
+          <div>History: {{ state.ai_history_status }} · {{ state.ai_debug }}</div>
           {% if state.ai_clamped_note %}<div class="ai-clamped">{{ state.ai_clamped_note }}</div>{% endif %}
         </div>
         <div class="hud-box" id="telemetry-hud">
@@ -3333,7 +3371,7 @@ HTML = """
       const aiHead = (st.pred_bays !== null && st.pred_bays !== undefined)
         ? '<b>' + fmt(st.pred_bays,2) + ' / 4 bays</b> (' + fmt(st.pred_occ_pct,1) + '%) | <b>P(&ge;80% Full):</b> ' + fmt(st.fullness_prob,1) + '% | <b>Risk:</b> ' + esc(st.ai_risk)
         : esc(st.ai_risk);
-      document.getElementById("ai-box").innerHTML = '<div><b>30-Min AI Forecast:</b> ' + aiHead + '</div><div>' + esc(st.ai_debug || "") + '</div>' + (st.ai_clamped_note ? '<div class="ai-clamped">' + esc(st.ai_clamped_note) + '</div>' : "");
+      document.getElementById("ai-box").innerHTML = '<div><b>30-Min AI Forecast:</b> ' + aiHead + '</div><div>' + 'History: ' + esc(st.ai_history_status) + ' · ' + esc(st.ai_debug || "") + '</div>' + (st.ai_clamped_note ? '<div class="ai-clamped">' + esc(st.ai_clamped_note) + '</div>' : "");
       updateGauge(st.pred_occ_pct, st.ai_risk);
       renderPendingEntry(st.pending_entry, st.pending_entry_elapsed_sec, st.pending_entry_timed_out);
       renderPendingExit(st.pending_exit);
@@ -4949,7 +4987,7 @@ DRIVER_HOME_HTML = """
         riskPill.className = rk ? ("pill pill-" + rk) : "pill pill-gold";
         updateGauge(d.pred_occ_pct, rk);
         buildMascotMessages(d);
-        document.getElementById("ai-note").textContent = d.ai_note || "Forecast refreshes automatically. It does not control the barriers.";
+        document.getElementById("ai-note").textContent = "History: " + d.ai_history_status + " · " + (d.ai_note || "Advisory forecast only.");
         livePill.innerHTML = '<span class="pill-dot"></span>Live';
         livePill.className = "pill pill-live";
       } catch (e) {
@@ -6240,6 +6278,7 @@ def api_status():
             "pred_occ_pct": state["pred_occ_pct"],
             "pred_bays": state["pred_bays"],
             "fullness_prob": state["fullness_prob"],
+            "ai_history_status": state["ai_history_status"],
             "ai_note": state["ai_clamped_note"],
         }
 
@@ -6708,6 +6747,7 @@ def build_admin_state_snapshot():
             "pred_bays": state["pred_bays"],
             "fullness_prob": state["fullness_prob"],
             "ai_clamped_note": state["ai_clamped_note"],
+            "ai_history_status": state["ai_history_status"],
             "ai_debug": state["ai_debug"],
             "sim_hour": state["sim_hour"],
             "pending_entry": pe_copy,
