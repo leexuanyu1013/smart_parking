@@ -468,6 +468,9 @@ def init_db():
                         WHERE evaluation_status IN ('MATCHED','MISSING')""")
         conn.execute("""CREATE INDEX IF NOT EXISTS idx_ai_recent_source
                         ON ai_predictions(forecast_source, horizon_min, pred_id DESC)""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS idx_ai_chart_matched
+                        ON ai_predictions(forecast_source, horizon_min, target_epoch DESC, pred_id DESC)
+                        WHERE evaluation_status='MATCHED' AND actual_bays IS NOT NULL""")
         # Some older installations already use occupancy_history for unrelated data.
         # Leave that table and any dependent views or triggers intact.
         global _history_table
@@ -2113,6 +2116,34 @@ HTML = """
     #ai-demo button:disabled{opacity:.45;cursor:default}
     #ai-demo p{line-height:1.5;color:#bcc8d8}
     #ai-demo #demo-message{color:#ffca39}
+    .replay-panel,.score-grid article{background:#0b0f16;border:1px solid #29303c;border-radius:14px;padding:16px;min-width:0}
+    .replay-panel{display:grid;grid-template-columns:minmax(0,2fr) minmax(210px,1fr);gap:24px;margin-bottom:16px}
+    .replay-panel h4,.score-grid small{font:700 12px var(--fm,monospace);letter-spacing:1px;text-transform:uppercase;color:#fbc331;margin:0 0 10px}
+    .replay-panel figure{margin:0;min-width:0}
+    .demo-graph{position:relative;margin-left:21px}
+    .demo-scale{position:absolute;left:-20px;top:0;bottom:0;display:flex;flex-direction:column;justify-content:space-between;color:#a5b2c4;font:12px monospace}
+    .replay-panel figcaption{display:flex;flex-wrap:wrap;gap:8px 16px;font-size:13px;color:#ccd4e1}
+    .replay-panel svg{display:block;width:100%;height:174px;overflow:visible;margin:10px 0}
+    .replay-panel svg *{vector-effect:non-scaling-stroke}
+    .replay-panel .demo-axis{display:flex;justify-content:space-between;font:12px monospace;color:#adb9c9}
+    .demo-slots{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:18px 0}
+    .demo-slot{display:grid;justify-items:center;gap:8px;padding:10px 0;border:1px dashed #415064;border-radius:8px;color:#9facbf;font:12px monospace}
+    .demo-slot i{width:min(24px,85%);height:44px;border:2px solid #435166;border-radius:8px;transition:transform .35s,background .35s}
+    .demo-slot.taken{border:1px solid #a37716;background:#241d0e;color:#ffd15b}
+    .demo-slot.taken i{transform:translateY(3px);border-color:#ffca38;background:linear-gradient(#ffca38 22%,#242734 22% 38%,#ffc32c 38% 72%,#242734 72% 84%,#ffca38 84%)}
+    .replay-panel .compare{display:grid;grid-template-columns:76px 1fr;align-items:center;gap:10px;color:#d2d9e4;font-size:13px}
+    .compare b{height:8px;border-radius:6px;background:#263142;overflow:hidden}
+    .compare i{display:block;width:0;height:100%;background:#fbbf24;transition:width .45s}
+    #demo-count-bar{background:#49de91}
+    .score-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:14px 0}
+    .score-grid strong{display:block;font-size:24px;color:#fff;font-variant-numeric:tabular-nums;margin:6px 0}
+    .score-grid span,#score-detail,#demo-verdict{font-size:14px;color:#b7c1d1}
+    #demo-verdict{display:block;margin-top:8px}
+    #demo-error[data-level=close]{color:#52dc94}
+    #demo-error[data-level=medium]{color:#ffca38}
+    #demo-error[data-level=wide]{color:#ff8585}
+    @media(max-width:780px){.replay-panel{grid-template-columns:1fr}.score-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.score-grid article{padding:10px}.score-grid small{letter-spacing:0}.score-grid strong{font-size:20px}#ai-demo .demo-controls>*{flex:1 1 130px}}
+    @media(prefers-reduced-motion:reduce){.demo-slot i,.compare i{transition:none}}
     table.ai-table{min-width:680px;}
     th,td{padding:8px 9px;border-bottom:1px solid rgba(255,255,255,.06);text-align:left;white-space:nowrap;color:#dbe4f2;}
     th{background:#161d29;color:var(--gold);font-family:var(--fd);font-size:13.5px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;}
@@ -2703,7 +2734,30 @@ HTML = """
         <div>Simulated time<strong id="demo-clock">13:00</strong></div>
         <div>Forecast for 13:30<strong id="demo-forecast">&mdash;</strong></div>
         <div>Simulated occupancy<strong id="demo-current">&mdash;</strong></div>
-        <div>Absolute error at 13:30<strong id="demo-error">&mdash;</strong></div>
+        <div>Absolute error at 13:30<strong id="demo-error">&mdash;</strong><span id="demo-verdict"></span></div>
+      </div>
+      <div class="replay-panel">
+        <figure>
+          <h4>Simulated occupancy · 0–4 bays</h4>
+          <figcaption><span style="color:#52dc94">━━ Simulated count</span><span style="color:#ffca38">┄┄ 13:30 forecast</span></figcaption>
+          <div class="demo-graph">
+          <div class="demo-scale" aria-hidden="true"><span>4</span><span>3</span><span>2</span><span>1</span><span>0</span></div>
+          <svg viewBox="0 0 300 120" preserveAspectRatio="none" role="img" id="demo-plot" aria-label="Waiting for simulation">
+            <path d="M0 4H300 M0 32H300 M0 60H300 M0 88H300 M0 116H300" stroke="#30394a"/>
+            <path id="demo-fill" fill="#49de9119"/>
+            <path id="demo-line" fill="none" stroke="#49de91" stroke-width="3" stroke-linejoin="round"/>
+            <path id="demo-target" stroke="#ffca38" stroke-width="2" stroke-dasharray="6 5"/>
+            <path id="demo-cursor" stroke="#f4f6f9" stroke-opacity=".6"/>
+          </svg>
+          </div>
+          <div class="demo-axis" style="margin-left:21px"><span>13:00</span><span>13:10</span><span>13:20</span><span>13:30</span></div>
+        </figure>
+        <div>
+          <h4>Simulated bays</h4>
+          <div class="demo-slots" aria-hidden="true">{% for n in range(1,5) %}<span class="demo-slot"><i></i>0{{ n }}</span>{% endfor %}</div>
+          <div class="compare">Forecast<b><i id="demo-pred-bar"></i></b>Simulated<b><i id="demo-count-bar"></i></b></div>
+          <p id="demo-caption">Choose a scenario to begin.</p>
+        </div>
       </div>
       <div id="demo-status" role="status">Checking demo status...</div>
       <progress id="demo-progress" max="30" value="0" aria-label="Elapsed simulated minutes"></progress>
@@ -2719,7 +2773,13 @@ HTML = """
 
     <section class="card anim-in d5">
       <div class="card-head"><h3>AI Prediction Log</h3><span class="card-meta">ai_predictions &mdash; 30-min horizon</span></div>
-      <p id="ai-evaluation" style="color:#f5cf73;line-height:1.6">{{ ai_summary }}</p>
+      <div id="ai-evaluation" style="color:#f5cf73;line-height:1.6">{{ ai_summary }}</div>
+      <div class="score-grid">
+        {% for key, label, note in [('mae_bays','AI MAE','Average error in bays'),('persistence_mae_bays','Baseline MAE','If occupancy held steady'),('rmse_bays','RMSE','Weights large errors more'),('brier','Brier score','Full occupancy probability')] %}
+        <article><small>{{ label }}</small><strong id="score-{{ key }}">—</strong><span>{{ note }}</span></article>
+        {% endfor %}
+      </div>
+      <p id="score-detail" style="margin-bottom:14px"></p>
       <div class="table-wrap">
         <table class="ai-table">
           <thead><tr><th>ID</th><th>Time</th><th>Now</th><th>d30</th><th>Hour</th><th>Pred +30m</th><th>Actual +30m</th><th>P(&ge;80%)</th><th>Risk</th></tr></thead>
@@ -3504,13 +3564,59 @@ HTML = """
             ? ' <button type="button" class="btn btn-secondary" data-pass="' + Number(r.session_id) + '" data-vehicle="' + esc(r.vehicle_id) + '">Driver PIN</button>' : "") +
           "</td><td>" + esc(bayTxt) + "</td><td>" + esc(r.entry_time) + "</td><td>" + esc(r.billing_time || "-") + "</td><td>" + esc(r.payment_time || "-") + "</td><td>" + esc(r.exit_time || "-") + "</td><td>" + esc(r.cancelled_at || "-") + "</td><td>" + dur + "</td><td>" + fmt(r.parking_fee, 2) + "</td><td>" + esc(r.payment_status) + '</td><td><span class="' + stCls + '">' + esc(r.session_status) + "</span></td></tr>";
       }).join("");
-      document.getElementById("ai-evaluation").textContent = data.ai_summary;
+      renderScores(data.ai_metrics);
       document.getElementById("ai-tbody").innerHTML = (data.ai_rows || []).map(a => {
         const act = (a.evaluation_status === "MATCHED") ? esc(a.actual_bays) + "/4 (" + fmt(a.actual_occ_pct, 1) + "%)" : esc(a.evaluation_status);
         return "<tr><td>" + esc(a.pred_id) + "</td><td>" + esc(a.predicted_at) + "</td><td>" + esc(a.occupied_bays) + "/4</td><td>" + fmtS(a.occ_change_30m, 2) + "</td><td>" + fmt(a.effective_hour, 1) + (a.hour_clamped ? "*" : "") + "</td><td>" + fmt(a.pred_bays, 2) + "/4 (" + fmt(a.pred_occ_pct, 1) + "%)</td><td>" + act + "</td><td>" + fmt(a.prob_full_pct, 1) + "%</td><td>" + esc(a.risk_label) + "</td></tr>";
       }).join("");
       handleVehicleLifecycle(data);
     }
+    function renderScores(m) {
+      const put = (id, text) => document.getElementById(id).textContent = text;
+      put("ai-evaluation", "30-min " + m.source + " · " + m.matched + " matched · " + m.missing + " missing · Up to 100 recent results");
+      for (const key of ["mae_bays","persistence_mae_bays","rmse_bays","brier"]) {
+        put("score-" + key, m[key] == null ? "—" : String(m[key]));
+      }
+      const last = m.latest_match;
+      if (!last) {
+        put("score-detail","Waiting for matching observations. Allow about 31 real minutes. Accelerated demo runs are excluded.");
+        return;
+      }
+      const gap = Math.round((m.persistence_mae_bays - m.mae_bays)*1000)/1000;
+      const comparison = gap === 0 ? "AI and baseline MAE are equal." :
+        "AI MAE is " + Math.abs(gap) + " bays " + (gap > 0 ? "lower" : "higher") + " than baseline.";
+      put("score-detail", comparison + " Latest match from " + last.predicted_at + " · Forecast " +
+          last.pred_bays + " vs observed " + last.actual_bays + " bays. Lower scores are better.");
+    }
+    renderScores({{ ai_metrics|tojson }});
+
+    function renderReplay(d) {
+      const get = id => document.getElementById("demo-" + id);
+      const values = d.samples || [];
+      const x = d.elapsed * 10;
+      const y = n => 116 - n*28;
+      let line = "";
+      if (values.length) {
+        line = "M0 " + y(values[0]);
+        values.slice(1).forEach((v,i) => { line += " H" + (i+1)*50 + " V" + y(v); });
+        line += " H" + x;
+      }
+      get("line").setAttribute("d",line);
+      get("fill").setAttribute("d",line ? line + " V116 H0 Z" : "");
+      get("cursor").setAttribute("d",line ? "M" + x + " 4V116" : "");
+      get("target").setAttribute("d",line ? "M0 " + y(d.predicted) + "H300" : "");
+      get("plot").setAttribute("aria-label",line ? "Simulated bay counts at five-minute intervals: " + values.join(", ") + ". Forecast for 13:30: " + d.predicted : "Waiting for simulation");
+      document.querySelectorAll(".demo-slot").forEach((node,i) => node.classList.toggle("taken",i < d.observed));
+      get("pred-bar").style.width = (d.predicted || 0)*25 + "%";
+      get("count-bar").style.width = (d.observed || 0)*25 + "%";
+      const final = d.error != null;
+      get("error").dataset.level = !final ? "" : d.error <= .5 ? "close" : d.error <= 1 ? "medium" : "wide";
+      get("verdict").textContent = !final ? "" : d.error === 0 ? "Exact match" : d.predicted < d.observed ? "Underestimate" : "Overestimate";
+      get("caption").textContent = !line ? "Choose a scenario to begin." : final ?
+        "13:30 result · " + d.predicted.toFixed(2) + " predicted vs " + d.observed + " simulated" :
+        "Forecast held fixed until 13:30. Error is scored at the end.";
+    }
+
     // Poll only the lightweight demo endpoint while the presentation is running.
     (() => {
       const el = key => document.getElementById("demo-" + key);
@@ -3538,6 +3644,7 @@ HTML = """
           el("start").disabled = running;
           el("stop").disabled = !running;
           el("reset").disabled = d.status === "IDLE";
+          renderReplay(d);
           el("progress").value = d.elapsed;
           el("clock").textContent = "13:" + String(Math.floor(d.elapsed)).padStart(2,"0");
           el("forecast").textContent = d.predicted == null ? "—" : d.predicted.toFixed(2) + " / 4";
@@ -4138,6 +4245,10 @@ DRIVER_HOME_HTML = """
     .mascot-arrow:hover{border-color:var(--gold);color:var(--gold-hi);background:rgba(245,184,0,.12);}
     /* Recent 30-minute model outlook chart */
     @keyframes dotPulse{0%{r:4.5;opacity:.7;}100%{r:13;opacity:0;}}
+    .trend-switch{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}
+    .trend-switch button{font:inherit;font-size:14px;font-weight:700;color:#d0d6e0;background:#10151e;border:1px solid #343b47;border-radius:9px;padding:10px 14px;cursor:pointer}
+    .trend-switch button[aria-pressed=true]{color:#120e03;background:#ffc323;border-color:#ffc323}
+    .trend-switch button:focus-visible{outline:2px solid white;outline-offset:2px}
     .forecast-history-intro{margin:0 0 12px;color:var(--muted);font-size:13px;}
     .forecast-legend{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:0 0 10px;color:#cbd5e1;font-size:11.5px;font-weight:700;}
     .forecast-legend span{display:inline-flex;align-items:center;gap:7px;}
@@ -4145,7 +4256,6 @@ DRIVER_HOME_HTML = """
     .legend-swatch{width:18px;height:3px;border-radius:4px;display:inline-block;}
     .legend-current{background:#4ade80;box-shadow:0 0 8px rgba(74,222,128,.55);}
     .legend-predicted{background:#f5b800;box-shadow:0 0 8px rgba(245,184,0,.55);}
-    .legend-verified{width:8px;height:8px;border-radius:1px;border:2px solid #38bdf8;background:#0c1017;transform:rotate(45deg);}
     .legend-thresh{width:18px;height:0;border-top:2px dashed rgba(239,68,68,.75);}
     .forecast-chart-wrap{position:relative;padding:14px 12px 10px;border:1px solid rgba(255,255,255,.09);border-radius:14px;background:radial-gradient(ellipse 80% 55% at 50% 0%,rgba(245,184,0,.06),transparent 70%),#0a0e15;min-height:244px;}
     .forecast-chart-canvas{display:block;width:100%;height:264px;min-height:220px;max-height:300px;visibility:visible;}
@@ -4376,11 +4486,14 @@ DRIVER_HOME_HTML = """
         <h3>AI Forecast Trend</h3>
         <span class="pill pill-gold">30-minute outlooks</span>
       </div>
-      <p class="forecast-history-intro">Hover or tap any snapshot to compare current occupied bays against the Stage 2 Random Forest 30-minute forecast.</p>
+      <div class="trend-switch" role="group" aria-label="Forecast chart view">
+        <button type="button" id="trend-recent" aria-pressed="true">Recent forecasts</button>
+        <button type="button" id="trend-matched" aria-pressed="false">Matched results</button>
+      </div>
+      <p class="forecast-history-intro" id="trend-description">Hover or tap a snapshot to inspect it.</p>
       <div class="forecast-legend" aria-label="Chart legend">
-        <span><i class="legend-swatch legend-current"></i>Occupied at snapshot</span>
+        <span><i class="legend-swatch legend-current"></i><b id="trend-observation">Occupied at snapshot</b></span>
         <span><i class="legend-swatch legend-predicted"></i>Predicted +30 min</span>
-        <span id="legend-verified" hidden><i class="legend-verified"></i>Verified +30 min actual</span>
         <span><i class="legend-thresh"></i>80% full threshold</span>
       </div>
       <div class="forecast-chart-wrap" id="forecast-chart-wrap">
@@ -4755,9 +4868,24 @@ DRIVER_HOME_HTML = """
 
     function shortClockLabel(raw) {
       const value = String(raw || "");
-      return value.length >= 16 ? value.slice(11, 16) : "";
+      return value.length >= 16 ? value.slice(11, 19) : "";
     }
 
+    let matchedView = false;
+    let trendData = null;
+    function selectTrend(matched) {
+      matchedView = matched;
+      document.getElementById("trend-recent").setAttribute("aria-pressed", String(!matched));
+      document.getElementById("trend-matched").setAttribute("aria-pressed", String(matched));
+      document.getElementById("trend-observation").textContent = matched ? "Observed +30 min" : "Occupied at snapshot";
+      document.getElementById("trend-description").textContent = (matched ?
+        "Compare each forecast with occupancy recorded 30 minutes later. " :
+        "Compare occupancy at each snapshot with its 30-minute forecast. ") +
+        "Points are evenly spaced by forecast order. Hover or tap for details.";
+      if (trendData) renderForecastHistory(matched ? trendData.matched : trendData.history);
+    }
+    document.getElementById("trend-recent").onclick = () => selectTrend(false);
+    document.getElementById("trend-matched").onclick = () => selectTrend(true);
     let lastForecastHistory = [];
     let forecastCanvasBound = false;
 
@@ -4767,13 +4895,13 @@ DRIVER_HOME_HTML = """
       const tip = document.getElementById("forecast-tooltip");
       const empty = document.getElementById("forecast-history-empty");
       const statsEl = document.getElementById("forecast-stats");
-      const legendVerified = document.getElementById("legend-verified");
       const summary = document.getElementById("forecast-history-summary");
       const latestLabel = document.getElementById("forecast-history-latest");
       if (!canvas || !wrap || !empty || !summary || !latestLabel) return;
 
       const history = (Array.isArray(rows) ? rows : []).filter(row =>
-        row && isValidNum(row.occupied_bays) && isValidNum(row.pred_bays)
+        row && isValidNum(row.occupied_bays) && isValidNum(row.pred_bays) &&
+        (!matchedView || (row.evaluation_status === "MATCHED" && isValidNum(row.actual_bays)))
       ).slice(-12);
       lastForecastHistory = history;
       if (tip) tip.hidden = true;
@@ -4792,9 +4920,9 @@ DRIVER_HOME_HTML = """
         canvas.hidden = true;
         empty.hidden = false;
         if (statsEl) { statsEl.hidden = true; statsEl.textContent = ""; }
-        if (legendVerified) legendVerified.hidden = true;
-        empty.textContent = "The chart will appear after the AI records its first forecast update.";
-        summary.textContent = "No forecast history recorded yet";
+        empty.textContent = matchedView ? "Waiting for a recorded outcome. Allow about 31 real minutes. Demo runs are separate." :
+          "The chart will appear after the AI records its first forecast update.";
+        summary.textContent = matchedView ? "No matched results yet" : "No forecast history recorded yet";
         latestLabel.textContent = "Waiting for AI data";
         return;
       }
@@ -4802,7 +4930,7 @@ DRIVER_HOME_HTML = """
       canvas.hidden = false;
       empty.hidden = true;
 
-      const cssWidth = Math.max(300, Math.floor(canvas.getBoundingClientRect().width || wrap.clientWidth || 760));
+      const cssWidth = Math.max(200, Math.floor(canvas.getBoundingClientRect().width || wrap.clientWidth || 760));
       const cssHeight = Math.max(190, Math.floor(canvas.getBoundingClientRect().height || 264));
       const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
       canvas.width = Math.round(cssWidth * dpr);
@@ -4816,16 +4944,10 @@ DRIVER_HOME_HTML = """
       const plotW = Math.max(100, cssWidth - left - right);
       const plotH = Math.max(80, cssHeight - top - bottom);
       const baseY = top + plotH;
-      const actualValues = history.map(r => Math.max(0, Math.min(4, Number(r.occupied_bays))));
+      const actualValues = history.map(r => Math.max(0, Math.min(4, Number(matchedView ? r.actual_bays : r.occupied_bays))));
       const predictedValues = history.map(r => Math.max(0, Math.min(4, Number(r.pred_bays))));
-      const maxData = Math.max(0, ...actualValues, ...predictedValues);
-      // Zoom small occupancy values while keeping the labels explicit. Full
-      // capacity remains 4 bays; the chart never fabricates or rescales values.
-      let maxY;
-      if (maxData <= 0.05) maxY = 0.05;
-      else if (maxData <= 0.25) maxY = Math.max(0.25, Math.ceil(maxData * 20) / 20);
-      else if (maxData <= 1) maxY = Math.max(1, Math.ceil(maxData * 4) / 4);
-      else maxY = 4;
+      // Use the same capacity scale across both views, even for nearly empty sites.
+      const maxY = 4;
       const yFor = value => baseY - (Math.max(0, Math.min(maxY, value)) / maxY) * plotH;
       const xFor = index => history.length === 1 ? left + plotW / 2 : left + (index / (history.length - 1)) * plotW;
 
@@ -4916,9 +5038,11 @@ DRIVER_HOME_HTML = """
         });
       });
 
-      const tickEvery = history.length <= 6 ? 1 : (history.length <= 9 ? 2 : 3);
+      const tickCount = Math.min(history.length, Math.max(2, Math.floor(plotW / 75) + 1));
+      const ticks = new Set(Array.from({length:tickCount}, (_,i) =>
+        Math.round(i * (history.length - 1) / Math.max(1,tickCount - 1))));
       history.forEach((row, index) => {
-        if (index !== 0 && index !== history.length - 1 && index % tickEvery !== 0) return;
+        if (!ticks.has(index)) return;
         ctx.fillStyle = "#9aa8ba";
         ctx.textAlign = "center";
         ctx.font = "10px Consolas, monospace";
@@ -4947,17 +5071,23 @@ DRIVER_HOME_HTML = """
         title.textContent = String(row.predicted_at || "Forecast snapshot");
         const actual = document.createElement("div");
         actual.className = "ft-row";
-        actual.textContent = "Actual: " + Number(row.occupied_bays).toFixed(0) + "/4 bays";
+        actual.textContent = matchedView ? "Observed +30 min: " + row.actual_bays + "/4 bays" :
+          "At snapshot: " + row.occupied_bays + "/4 bays";
         const predicted = document.createElement("div");
         predicted.className = "ft-row";
         predicted.textContent = "Predicted +30 min: " + Number(row.pred_bays).toFixed(2) + "/4 bays";
         tip.append(title, actual, predicted);
+        if (matchedView) {
+          const error = document.createElement("div");
+          error.textContent = "Absolute error: " + Math.abs(row.pred_bays-row.actual_bays).toFixed(2) + " bays";
+          tip.append(error);
+        }
+        tip.hidden = false;
         const wrapRect = wrap.getBoundingClientRect();
         const tipWidth = tip.offsetWidth || 205;
         let leftPx = pointX + 14;
         if (leftPx + tipWidth > wrapRect.width - 8) leftPx = Math.max(8, pointX - tipWidth - 14);
         tip.style.left = Math.round(leftPx) + "px";
-        tip.hidden = false;
       };
       if (!forecastCanvasBound) {
         canvas.addEventListener("pointermove", showAtPointer);
@@ -4967,14 +5097,14 @@ DRIVER_HOME_HTML = """
       }
 
       const latest = history[history.length - 1];
-      const latestOcc = Number(latest.occupied_bays);
+      const latestOcc = Number(matchedView ? latest.actual_bays : latest.occupied_bays);
       const latestPred = Number(latest.pred_bays);
       const peakPred = Math.max(...predictedValues);
       const verified = history.filter(row => row.evaluation_status === "MATCHED" && isValidNum(row.actual_bays));
       if (statsEl) {
         statsEl.textContent = "";
         const chips = [
-          ["Latest change", ((latestPred - latestOcc) >= 0 ? "+" : "") + (latestPred - latestOcc).toFixed(2) + " bays"],
+          [matchedView ? "Latest forecast − observed" : "Latest change", ((latestPred - latestOcc) >= 0 ? "+" : "") + (latestPred - latestOcc).toFixed(2) + " bays"],
           ["Peak forecast", peakPred.toFixed(2) + "/4 bays"],
           ["Scale", maxY.toFixed(maxY < 1 ? 2 : 1) + " bays"]
         ];
@@ -4994,8 +5124,7 @@ DRIVER_HOME_HTML = """
         });
         statsEl.hidden = false;
       }
-      if (legendVerified) legendVerified.hidden = !verified.length;
-      summary.textContent = history.length + " recent model snapshots · latest at " + (shortClockLabel(latest.predicted_at) || "latest update");
+      summary.textContent = history.length + (matchedView ? " matched forecasts" : " recent snapshots") + " · " + trendData.source + " · Latest issued " + latest.predicted_at;
       latestLabel.textContent = "30 min: " + latestPred.toFixed(2) + " / 4 bays";
     }
 
@@ -5013,19 +5142,20 @@ DRIVER_HOME_HTML = """
         });
         if (!response.ok) throw new Error("HTTP " + response.status);
         const data = await response.json();
-        renderForecastHistory(data.history || []);
+        trendData = data;
+        selectTrend(matchedView);
       } catch (error) {
         const canvas = document.getElementById("forecast-history-chart");
         const tip = document.getElementById("forecast-tooltip");
         const empty = document.getElementById("forecast-history-empty");
         const statsEl = document.getElementById("forecast-stats");
-        const legendVerified = document.getElementById("legend-verified");
         const summary = document.getElementById("forecast-history-summary");
         const latestLabel = document.getElementById("forecast-history-latest");
+        trendData = null;
+        lastForecastHistory = [];
         if (canvas) canvas.hidden = true;
         if (tip) tip.hidden = true;
         if (statsEl) statsEl.hidden = true;
-        if (legendVerified) legendVerified.hidden = true;
         if (empty) {
           empty.hidden = false;
           empty.textContent = "Forecast history is temporarily unavailable. The live occupancy and AI summary above will continue updating.";
@@ -6455,20 +6585,24 @@ def api_ai_forecast_history():
     """Returns recent saved 30-minute AI snapshots for the public driver chart."""
     conn = get_conn()
     try:
-        rows = conn.execute(
-            """SELECT pred_id, predicted_at, horizon_min, occupied_bays, pred_bays,
-                      pred_occ_pct, prob_full_pct, risk_label, hour_clamped,
-                      actual_bays, actual_occ_pct, evaluated_at, evaluation_status
-               FROM ai_predictions WHERE forecast_source=? AND horizon_min=30
-               ORDER BY pred_id DESC LIMIT 12""", (occupancy_source(),)
-        ).fetchall()
+        source = occupancy_source()
+        fields = """SELECT pred_id, predicted_at, horizon_min, occupied_bays, pred_bays,
+                           pred_occ_pct, prob_full_pct, risk_label, hour_clamped,
+                           actual_bays, actual_occ_pct, evaluated_at, evaluation_status
+                    FROM ai_predictions WHERE forecast_source=? AND horizon_min=30 """
+        rows = conn.execute(fields + "ORDER BY pred_id DESC LIMIT 12", (source,)).fetchall()
+        matched = conn.execute(fields + """
+            AND evaluation_status='MATCHED' AND actual_bays IS NOT NULL
+            ORDER BY target_epoch DESC, pred_id DESC LIMIT 12""", (source,)).fetchall()
     except sqlite3.Error:
         app.logger.exception("Driver AI forecast-history query failed")
         return jsonify({"error": "AI forecast history is temporarily unavailable."}), 503
     finally:
         conn.close()
 
-    response = jsonify({"history": [dict(row) for row in reversed(rows)]})
+    response = jsonify({"history": [dict(row) for row in reversed(rows)],
+                        "matched": [dict(row) for row in reversed(matched)],
+                        "source": source})
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return response
 
@@ -6946,7 +7080,7 @@ def _demo_snapshot():
     observed = path[1 + int(elapsed // 5)]
     return dict(status="COMPLETE" if complete else "STOPPED" if "stopped" in run else "RUNNING",
                 elapsed=elapsed, scenario=run["scenario"], previous=path[0], initial=path[1],
-                observed=observed, predicted=run["predicted"], probability=run["probability"],
+                observed=observed, samples=path[1:2 + int(elapsed // 5)], predicted=run["predicted"], probability=run["probability"],
                 error=round(abs(run["predicted"] - observed), 2) if complete else None)
 
 
@@ -7017,12 +7151,14 @@ def api_admin_status():
 @app.route("/admin")
 @admin_required
 def admin_dashboard():
+    metrics = forecast_metrics()
     return render_cached_template(
         "admin_dashboard", HTML,
         state=build_admin_state_snapshot(),
         rows=get_sessions(),
         ai_rows=get_recent_ai_predictions(8),
-        ai_summary=evaluation_summary(forecast_metrics()),
+        ai_summary=evaluation_summary(metrics),
+        ai_metrics=metrics,
         demo=DEMO_TIME_SCALE,
         use_serial=USE_SERIAL,
         server_now_ms=int(time.time() * 1000),
