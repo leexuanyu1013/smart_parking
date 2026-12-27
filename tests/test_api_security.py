@@ -19,6 +19,7 @@ class ApiSecurityTests(IsolatedParking, unittest.TestCase):
             session["_csrf_token"] = self.csrf
             if admin:
                 session["is_admin"] = True
+                session["admin_authenticated_at"] = parking._admin_session_now()
 
     def post_admin(self, route, **data):
         return self.client.post(route, data=data, headers=self.ajax)
@@ -27,8 +28,12 @@ class ApiSecurityTests(IsolatedParking, unittest.TestCase):
         for route in ("/admin", "/api/admin/status"):
             with self.subTest(route=route):
                 r = self.client.get(route)
-                self.assertEqual(r.status_code, 302)
-                self.assertIn("/admin/login", r.location)
+                if route.startswith("/api/"):
+                    self.assertEqual(r.status_code, 401)
+                    self.assertIn("error", r.json)
+                else:
+                    self.assertEqual(r.status_code, 302)
+                    self.assertIn("/admin/login", r.location)
 
     def test_all_admin_actions_require_authentication_even_with_csrf(self):
         self.session()
@@ -37,8 +42,8 @@ class ApiSecurityTests(IsolatedParking, unittest.TestCase):
                       "/resend_exit_cmd", "/set_hour", "/admin/logout"):
             with self.subTest(route=route):
                 r = self.post_admin(route, session_id=1, vehicle_id="CAR001", bay=1)
-                self.assertEqual(r.status_code, 302)
-                self.assertIn("/admin/login", r.location)
+                self.assertEqual(r.status_code, 401)
+                self.assertIn("error", r.json)
         self.mock_send.assert_not_called()
         self.mock_sync.assert_not_called()
 
