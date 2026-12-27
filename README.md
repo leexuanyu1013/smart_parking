@@ -2,7 +2,7 @@
 
 A four-bay smart parking project built around a Python/Flask web application, SQLite session storage, Random Forest occupancy forecasting, and an ESP32-based hardware interface. The repository also includes scripts for generating and comparing AI models.
 
-> **Project status:** This README documents the original application baseline at commit `ac975814cc6630d05f7e8795e8173735f8e6e621`, together with the documentation, dependency, and automated testing additions made during Phases 2 and 3A–3C. Hardware firmware is maintained separately by a teammate and is not currently included in this repository. Verify the local configuration before connecting physical hardware or exposing the application to a network.
+> **Project status:** This README documents the original application baseline at commit `ac975814cc6630d05f7e8795e8173735f8e6e621`, together with the documentation, dependency, and automated testing additions made during Phases 2 and 3A–3D.1. Hardware firmware is maintained separately by a teammate and is not currently included in this repository. Verify the local configuration before connecting physical hardware or exposing the application to a network.
 
 ## Features represented in the repository
 
@@ -41,10 +41,11 @@ smart_parking/
 │   ├── test_parking_workflow.py
 │   ├── test_concurrency.py
 │   ├── test_recovery.py
-│   └── test_api_security.py
+│   ├── test_api_security.py
+│   └── test_admin_authentication.py
 └── README.md
 ```
-The `tests/` directory contains the automated baseline and parking transaction workflow tests added during Phase 2. The `firmware/` directory is a planned location for the teammate-maintained ESP32 `.ino` file and is not currently included. The synthetic four-bay dataset is tracked in the original repository and can be regenerated locally by `generate_synthetic_train_ai.py`. Phase 3A–3C adds concurrency, recovery and API/administrative feedback tests.
+The `tests/` directory contains the automated baseline and parking transaction workflow tests added during Phase 2. The `firmware/` directory is a planned location for the teammate-maintained ESP32 `.ino` file and is not currently included. The synthetic four-bay dataset is tracked in the original repository and can be regenerated locally by `generate_synthetic_train_ai.py`. Phase 3A–3C adds concurrency, recovery and API/administrative feedback tests. Phase 3D.1 adds admin authentication tests.
 
 Local databases, certificates/private keys, virtual environments, startup scripts, and backup copies are excluded by `.gitignore`.
 
@@ -102,6 +103,17 @@ $env:BLYNK_TOKEN = "<set-your-blynk-device-token>"
 ```
 
 `FLASK_SECRET_KEY` should be a long, unpredictable value and must remain stable across restarts when persistent browser sessions are required. Rotate any token or credential that may have been exposed. The repository's `.gitignore` excludes local `start.ps1`, `.env` files, certificate files, private keys, and SQLite database files; still check that secrets have never been committed before publishing changes.
+
+### Administrator login protection (Phase 3D.1)
+
+- Five failed password attempts from the same client IP within a five-minute window trigger a five-minute cooldown. The fifth failure and subsequent attempts during the cooldown return HTTP 429 with a `Retry-After` header; even a correct password must wait. Four earlier failures return HTTP 401. A successful login before the limit clears the failure counter. Requests rejected by CSRF do not count as password attempts.
+- The login throttle is thread-safe and bounded to 1,024 tracked client addresses; if full, further new addresses are temporarily rejected. Entries expire automatically on the next login attempt. It is local to one application process and resets on restart; clients sharing an IP share the limit. Distributed attacks or production deployments require additional shared/account-level or upstream protection.
+- Login uses the existing `ADMIN_PASSWORD` environment variable; if unset, login is unavailable (HTTP 503). The existing Flask secret and cookie settings remain in use. Login rotates the CSRF token.
+- Admin authorization expires 30 minutes after successful login regardless of dashboard polling. Old sessions without the new authentication timestamp require login again. Unauthenticated browser pages redirect to login; admin JSON/AJAX requests with valid CSRF (where applicable) return HTTP 401. Admin responses and login pages are marked no-store; logout remains a CSRF-protected POST and clears the browser session. Signed client-side cookies are not centrally revocable; a stolen cookie can remain valid until its original expiry, so use HTTPS for remote access and protect the Flask secret.
+- For local testing keep `TRUST_PROXY=0`. Enable it only behind an explicitly trusted, correctly configured proxy that overwrites/sanitizes forwarded headers and prevents direct external access to the backend. The limiter uses Flask's resolved client address, not raw headers. All clients may share a limit if a proxy does not expose trusted client addresses.
+- Driver Portal and scanner authorization remain separate planned phases. Do not expose the prototype publicly or connect live payment/hardware solely on the basis of this admin protection.
+
+For a local manual check, open the admin login, submit an incorrect password five times, observe the retry message, then wait five minutes and confirm your correct password works. The automated tests use controlled clocks so the test suite does not wait five or thirty minutes. No additional packages or database migrations are required.
 
 ### Important application settings
 
@@ -219,7 +231,7 @@ Check installed dependency consistency:
 ```powershell
 .\venv\Scripts\python.exe -m pip check
 ```
-Run the automated baseline, parking transaction, concurrency, restart recovery and API tests:
+Run the automated baseline, parking transaction, concurrency, restart recovery, API and administrator authentication tests:
 
 ```powershell
 .\venv\Scripts\python.exe -m unittest discover -s tests -v
@@ -243,7 +255,7 @@ for filename in ("parking_model.pkl", "parking_model_synthetic.pkl"):
 '@ | .\venv\Scripts\python.exe -
 ```
 
-These checks do not replace end-to-end testing of the browser interface, database workflows, Blynk, serial communication, or physical gates. The original baseline did not include automated tests; Phase 2 and Phase 3A–3C add them.
+These checks do not replace end-to-end testing of the browser interface, database workflows, Blynk, serial communication, or physical gates. The original baseline did not include automated tests; Phase 2 and Phase 3A–3D.1 add them.
 
 ## Current limitations and planned work
 
