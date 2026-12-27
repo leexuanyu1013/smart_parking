@@ -41,6 +41,7 @@ smart_parking/
 │   ├── test_occupancy_history.py
 │   ├── test_forecast_evaluation.py
 │   ├── test_ai_demo.py
+│   ├── test_visualisation.py
 │   ├── test_parking_workflow.py
 │   ├── test_concurrency.py
 │   ├── test_recovery.py
@@ -321,6 +322,28 @@ the current run. Restarting the server clears it. The controls use the existing
 admin session and CSRF protection. The normal forecast worker continues in
 parallel. Demo observations and scores never enter the public chart, Phase 5C
 metrics, billing, hardware controls or Blynk. No model files are written.
+
+## Phase 5E forecast visualisation
+
+In **Admin Dashboard → AI Forecast Demo**, the gold dashed line marks the
+fixed prediction for 13:30. The green line shows the simulated count so far.
+The four animated bays illustrate the count only. They do not identify real
+vehicles or bays. Reset clears this replay. The final absolute error is green
+through 0.5 bays, amber above 0.5 through 1 bay, and red above 1 bay. These
+colours are presentation guides, separate from full-occupancy risk.
+
+**AI Prediction Log** shows four scores and compares AI MAE against holding
+occupancy unchanged. A dash means no score is available yet. Only normal
+matched forecasts enter these scores. The demo remains independent.
+
+On the public **AI Forecast Trend**, select **Recent forecasts** for the
+latest 12 snapshots, or **Matched results** for the latest 12 matched pairs
+from the active source. In the second view, green is the observation at the
+forecast target and gold is the prediction. Hover or tap for the absolute
+error. The time axis uses forecast issue times, with equal spacing per record.
+Both views use a fixed 0–4 bay scale. Chart MAE covers the displayed pairs,
+while the admin cards use the Phase 5C window of up to 100 resolved rows.
+Startup adds a SQLite index for matched rows without altering saved results.
 
 ## Validation commands
 
