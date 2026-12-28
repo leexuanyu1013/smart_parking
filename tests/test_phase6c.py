@@ -145,3 +145,50 @@ class TunnelTests(unittest.TestCase):
         codes = []
         lp.drain_ngrok(["token private", "ERR_NGROK_108 private-url"], codes)
         self.assertEqual(codes, ["ERR_NGROK_108"])
+
+
+class AgentLaunchTests(unittest.TestCase):
+    def test_supervision_precedes_start(self):
+        import sys
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as directory:
+            marker = Path(directory) / "started"
+            def attach(helper):
+                self.assertIsNone(helper.poll())
+                self.assertFalse(marker.exists())
+            job = Mock()
+            job.add.side_effect = attach
+            cmd = [sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch(); print('ok')", str(marker)]
+            with lp.launch_agent(job, cmd, os.environ.copy(), {}) as helper:
+                self.assertEqual(helper.wait(timeout=10), 0)
+                self.assertEqual(helper.stdout.read().strip(), "ok")
+            job.add.assert_called_once_with(helper)
+            self.assertTrue(marker.exists())
+
+    def test_access_denied_never_starts_unsupervised_agent(self):
+        import sys
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as directory:
+            marker = Path(directory) / "must-not-start"
+            cmd = [sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", str(marker)]
+            job = Mock()
+            job.add.side_effect = PermissionError(5, "denied")
+            with self.assertRaises(PermissionError):
+                lp.launch_agent(job, cmd, os.environ.copy(), {})
+            self.assertFalse(marker.exists())
+            self.assertIsNotNone(job.add.call_args.args[0].poll())
+
+    @unittest.skipUnless(os.name == "nt", "Windows agent job cleanup")
+    def test_windows_agent_job_shutdown(self):
+        import sys
+        job = lp.WindowsJob()
+        try:
+            cmd = [sys.executable, "-c", "import time; print('started',flush=True); time.sleep(15)"]
+            helper = lp.launch_agent(job, cmd, os.environ.copy(), {"creationflags": lp.subprocess.CREATE_NO_WINDOW})
+            self.assertEqual(helper.stdout.readline().strip(), "started")
+        finally:
+            job.close()
+        helper.wait(timeout=5)
+        helper.stdout.close()
