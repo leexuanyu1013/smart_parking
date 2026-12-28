@@ -190,17 +190,18 @@ both processes. The launcher does not install a background service.
    variable `CLOUDFLARED_EXE` to its full path, without surrounding quotes.
    Reopen Explorer or sign back in after changing the environment.
    No new Python packages are needed.
-3. Keep `USE_SERIAL = False`. Start **launch.cmd**. The launcher checks the port
-   (default 5000), starts Waitress on loopback, and checks access protection
-   before starting cloudflared. After registration it opens the HTTPS link.
-   Initial DNS propagation can take a moment. Refresh if needed.
-4. Open the **full private link** printed in the console once in each phone
-   browser. It includes a temporary invitation. The address bar then removes
-   the invitation. Use the same browser and hostname for `/scan`, `/my-parking`
-   and `/admin`. The existing admin login and driver PIN still apply.
-   The local HTTP address printed by start.ps1 is for the tunnel origin only.
-5. Press **Q** when finished. If either service exits the launcher stops the
-   other. Reopen launch.cmd for a new address and invitation.
+3. Keep `USE_SERIAL = False`. Start **launch.cmd**. The launcher checks the
+   tunnel origin (default port 5000) and opens the **LAPTOP READY** link on a
+   separate 127.0.0.1 port. Both listeners use one parking runtime and database.
+   The browser removes the invitation after setting a cookie. Use the laptop
+   link on this laptop only. Keep the whole console private.
+4. The launcher checks the temporary Cloudflare hostname over HTTPS without
+   sending the invitation. After **PHONE READY**, open the complete private
+   HTTPS link once in each phone browser. Use that same browser for `/scan`,
+   `/my-parking` and `/admin`. Existing passwords and PINs still apply.
+   The phone and laptop invitations are separate and change on every launch.
+5. Press **Q** when finished. The laptop keeps working if the tunnel stops.
+   Closing the server ends both services.
 
 The full link grants scanner access. Share it only with trusted demo operators.
 Keep it out of screenshots, reports and public messages. The link works for the
@@ -214,6 +215,11 @@ refuses serial hardware mode. For local-only use, run `.\start.ps1` as before.
   first. The launcher never terminates an unrelated server.
 - A PowerShell policy error means the local script could not run. Follow the
   machine's script policy. The launcher does not override it.
+- For DNS_PROBE_FINISHED_NXDOMAIN, close old tabs and use this run's laptop link.
+  The launcher retries DNS and HTTPS checks automatically. If **PHONE UNVERIFIED**
+  appears after repeated DNS failures, try the current HTTPS invitation on
+  mobile data with phone Wi-Fi off. If both networks fail, press Q and relaunch.
+  Avoid sharing private links in screenshots or diagnostic output.
 - If registration times out, check Internet access and whether an existing
   cloudflared config conflicts with Quick Tunnels. Leave managed tunnel
   settings intact.
