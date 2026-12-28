@@ -158,13 +158,148 @@ def tunnel_url(events, children, timeout=90):
     raise LaunchError("Cloudflare did not register. Check Internet, cloudflared version and config.yaml.")
 
 
+NGROK = re.compile(r"https://[a-z0-9-]+\.ngrok-free\.(?:app|dev)/?", re.I)
+
+
+def ngrok_url(name, origin):
+    """Only accept this child agent's randomly named, loopback-backed endpoint."""
+    conn = http.client.HTTPConnection(LOCAL, 4040, timeout=1)
+    try:
+        conn.request("GET", "/api/endpoints")
+        response = conn.getresponse()
+        if response.status != 200:
+            return None
+        for item in json.loads(response.read(65536))["endpoints"]:
+            url = item["url"]
+            if (item["name"] == name and item["upstream"]["url"].rstrip("/") == origin
+                    and NGROK.fullmatch(url)):
+                return url.rstrip("/")
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    finally:
+        conn.close()
+
+
+def check_ngrok(name, origin, done, send):
+    url = None
+    while not done.is_set():
+        url = ngrok_url(name, origin)
+        if url:
+            break
+        if done.wait(0.5):
+            return
+    while not done.is_set():
+        status = phone_status(url)
+        if status == "ready":
+            send("ready", "Verified", url)
+        else:
+            send("checking", status, "")
+        if done.wait(30 if status == "ready" else 3):
+            return
+
+
+def supervise_phone(job, app, tunnel, ngrok, port, key, stop, notify, switches, hidden):
+    """One active child and private event queue per attempt. Never reuse stale events."""
+    origin = f"http://{LOCAL}:{port}"
+    env = {k: v for k, v in os.environ.items() if k.upper() not in
+           {"ADMIN_PASSWORD", "FLASK_SECRET_KEY", "BLYNK_TOKEN", "PARKING_LAUNCH_INVITE",
+            "PARKING_LAPTOP_KEY", "NGROK_AUTHTOKEN", "NGROK_API_KEY"}}
+    provider = "ngrok" if ngrok else "Cloudflare"
+    reason = "" if ngrok else "ngrok not found. "
+    while True:
+        notify("provider", provider, "")
+        notify("checking", reason + "Connecting…", "")
+        if stop():
+            return
+        proxy = None
+        done = threading.Event()
+        updates = queue.Queue()
+        def send(kind, message, link, target=updates):
+            target.put((kind, message, link))
+        failure = None
+        requested = None
+        try:
+            if provider == "ngrok":
+                if not ngrok:
+                    raise LaunchError("ngrok not found.")
+                name = "parking-" + secrets.token_hex(10)
+                cmd = [*ngrok, "http", origin, "--name", name, "--inspect=false"]
+            else:
+                if not tunnel:
+                    raise LaunchError("Cloudflare not found.")
+                cmd = [*tunnel, "tunnel", "--no-autoupdate", "--url", origin]
+            proxy = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE if provider == "Cloudflare" else subprocess.DEVNULL,
+                                     stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                     errors="replace", **hidden)
+            job.add(proxy)
+            if provider == "ngrok":
+                threading.Thread(target=check_ngrok, args=(name, origin, done, send), daemon=True).start()
+            else:
+                events = queue.Queue()
+                threading.Thread(target=read_tunnel, args=(proxy.stdout, events), daemon=True).start()
+                threading.Thread(target=monitor_phone, args=(events, {"Cloudflare": proxy}, key, done, send),
+                                 daemon=True).start()
+            last_good = time.monotonic()
+            while not stop():
+                if app.poll() is not None:
+                    return
+                if not switches.empty():
+                    requested = switches.get_nowait()
+                    break
+                if proxy.poll() is not None:
+                    failure = provider + " stopped."
+                    break
+                if provider == "ngrok" and time.monotonic() - last_good > 45:
+                    failure = "ngrok verification timed out."
+                    break
+                try:
+                    kind, msg, link = updates.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if provider == "ngrok" and kind == "ready":
+                    last_good = time.monotonic()
+                    link += "/?invite=" + key
+                notify(kind, msg, link)
+            else:
+                return
+        except (OSError, LaunchError) as exc:
+            failure = str(exc) if isinstance(exc, LaunchError) else provider + " could not start."
+        finally:
+            done.set()
+            if proxy is not None:
+                if proxy.poll() is None:
+                    proxy.kill()
+                proxy.wait(timeout=5)
+                if proxy.stdout:
+                    proxy.stdout.close()
+        if requested:
+            provider, reason = requested, ""
+        elif provider == "ngrok" and tunnel:
+            provider, reason = "Cloudflare", failure + " "
+        else:
+            notify("offline", failure + " Laptop access remains available.", "")
+            while not stop() and app.poll() is None:
+                try:
+                    provider = switches.get(timeout=0.25)
+                    reason = ""
+                    break
+                except queue.Empty:
+                    pass
+            else:
+                return
+
+
 def phone_status(url):
     """Probe the guarded route without sending either private invitation."""
-    if not LINK.fullmatch(url):
+    if not (LINK.fullmatch(url) or NGROK.fullmatch(url)):
         return "Invalid tunnel hostname"
     conn = http.client.HTTPSConnection(url.removeprefix("https://").rstrip("/"), timeout=5)
     try:
-        conn.request("GET", "/api/status", headers={"Cache-Control": "no-cache"})
+        headers = {"Cache-Control": "no-cache"}
+        if NGROK.fullmatch(url):
+            headers["ngrok-skip-browser-warning"] = "1"
+        conn.request("GET", "/api/status", headers=headers)
         response = conn.getresponse()
         if response.status == 403 and b"full private link" in response.read(512):
             return "ready"
@@ -237,7 +372,7 @@ def monitor_phone(events, children, key, done, notify=None):
             return
 
 
-def run(job, server, tunnel, port, open_browser, stop, notify=None):
+def run(job, server, tunnel, port, open_browser, stop, notify=None, switches=None):
     key = secrets.token_urlsafe(32)
     laptop_key = secrets.token_urlsafe(32)
     done = threading.Event()
@@ -252,6 +387,8 @@ def run(job, server, tunnel, port, open_browser, stop, notify=None):
                     laptop_port = alternate.getsockname()[1]
         env = dict(os.environ, PARKING_LAPTOP_KEY=laptop_key, PARKING_LAPTOP_PORT=str(laptop_port), PARKING_LAUNCH_INVITE=key, HOST=LOCAL, PORT=str(port),
                    TRUST_PROXY="1", COOKIE_SECURE="1", USE_HTTPS="0", PYTHONUNBUFFERED="1")
+        env.pop("NGROK_AUTHTOKEN", None)
+        env.pop("NGROK_API_KEY", None)
         hidden = {"creationflags": subprocess.CREATE_NO_WINDOW} if notify and os.name == "nt" else {}
         print("[1/2] Starting Waitress in simulation mode...")
         app = children["Parking server"] = subprocess.Popen(
@@ -284,12 +421,18 @@ def run(job, server, tunnel, port, open_browser, stop, notify=None):
             open_browser(local_link)
         except OSError:
             print("Browser did not open. Copy the full laptop link above.")
+        if switches is not None and notify:
+            path = os.getenv("NGROK_EXE") or shutil.which("ngrok.exe")
+            ngrok = [str(Path(path).resolve())] if path and Path(path).is_file() else None
+            supervise_phone(job, app, tunnel, ngrok, port, key, stop, notify, switches, hidden)
+            check_children({"Parking server": app})
+            return
         try:
             if not tunnel:
                 raise LaunchError("cloudflared.exe was not found.")
             print("[2/2] Connecting Cloudflare Quick Tunnel...")
             public_env = {k: v for k, v in os.environ.items() if k.upper() not in
-                          {"ADMIN_PASSWORD", "FLASK_SECRET_KEY", "BLYNK_TOKEN", "PARKING_LAUNCH_INVITE", "PARKING_LAPTOP_KEY"}}
+                          {"ADMIN_PASSWORD", "FLASK_SECRET_KEY", "BLYNK_TOKEN", "PARKING_LAUNCH_INVITE", "PARKING_LAPTOP_KEY", "NGROK_AUTHTOKEN", "NGROK_API_KEY"}}
             proxy = children["Cloudflare"] = subprocess.Popen(
                 [*tunnel, "tunnel", "--no-autoupdate", "--url", f"http://{LOCAL}:{port}"],
                 cwd=ROOT, env=public_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -323,14 +466,14 @@ def run(job, server, tunnel, port, open_browser, stop, notify=None):
                 child.stdout.close()
 
 
-def start(stop, notify=None):
+def start(stop, notify=None, switches=None):
     if os.name != "nt":
         raise LaunchError("Use launch.cmd on Windows.")
     path = os.environ.get("CLOUDFLARED_EXE") or shutil.which("cloudflared.exe")
     tunnel = [str(Path(path).resolve())] if path and Path(path).is_file() else None
     port = check_port(os.getenv("PORT", "5000"))
     server = server_command()
-    run(WindowsJob(), server, tunnel, port, os.startfile, stop, notify)
+    run(WindowsJob(), server, tunnel, port, os.startfile, stop, notify, switches)
 
 
 def main():
