@@ -13,6 +13,9 @@ def configure_demo_access(app, key, laptop_key=None):
 
     # Only our loopback WSGI adapter can set this flag. Never trust a Host or
     # forwarded header to decide whether to relax the secure cookie setting.
+    # Public, per-launch identifier. Never accepted as an access credential.
+    launch_id = hmac.digest(key.encode(), b"parking-origin-v1", "sha256").hex()
+
     class DemoSessions(SecureCookieSessionInterface):
         def get_cookie_secure(self, app):
             return False if request.environ.get("parking.laptop") else super().get_cookie_secure(app)
@@ -37,6 +40,8 @@ def configure_demo_access(app, key, laptop_key=None):
                 return response
         if not hmac.compare_digest(request.cookies.get(cookie, "").encode(), expected.encode()):
             response = make_response("Open the full private link shown in the parking launcher.", 403)
+            if not local and request.path == "/api/status":
+                response.headers["X-Parking-Launch"] = launch_id
             response.headers["Cache-Control"] = "no-store"
             return response
 
