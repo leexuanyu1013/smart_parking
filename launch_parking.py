@@ -193,7 +193,12 @@ def monitor_phone(events, children, key, done, notify=None):
         if not done.is_set():
             report("offline", f"{exc} Laptop access remains available.")
         return
+    if done.is_set() or not LINK.fullmatch(url):
+        return
     invite = url + "/?invite=" + key
+    if notify:
+        report("verifying", "Scan now. Checking the phone link in the background.", invite)
+    unexpected = False
     attempts = 0
     while not done.is_set():
         status = phone_status(url)
@@ -201,8 +206,22 @@ def monitor_phone(events, children, key, done, notify=None):
             return
         attempts += 1
         if status == "ready":
+            unexpected = False
             report("ready", "[PHONE READY] Private HTTPS link. Open once per phone browser.", invite)
             attempts = 0
+        elif notify:
+            if status.startswith("Unexpected HTTP"):
+                unexpected = True
+            if unexpected:
+                report("checking", "Unexpected website response. Waiting for verification.")
+            else:
+                reason = "Laptop DNS pending" if status == "DNS lookup failed" else "HTTPS pending"
+                progress = f"Check {attempts}/20" if attempts < 20 else "Still checking"
+                report("verifying", f"{reason}. {progress}. Try scanning on mobile data.", invite)
+            if attempts < 20:
+                if done.wait(3):
+                    return
+                continue
         elif attempts >= 20:
             if status == "DNS lookup failed":
                 report("unverified", "[PHONE UNVERIFIED] Try mobile data with Wi-Fi off. Laptop access remains available.", invite)
