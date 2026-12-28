@@ -210,14 +210,24 @@ def check_ngrok(name, origin, done, send, launch_id):
 # Gate child creation on successful supervision of a normal Python process.
 # Use python.exe (even from pythonw) with redirected streams and no shell.
 _AGENT_HELPER = """
-import subprocess, sys
-if sys.stdin.buffer.read(1) != b'1':
+import os, subprocess, sys, threading
+if os.read(0, 1) != b'1':
     sys.exit(120)
 try:
     agent = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
 except OSError as exc:
     print('AGENT_START_ERROR_' + str(getattr(exc, 'winerror', None) or exc.errno), flush=True)
     sys.exit(121)
+# The launching process owns the original agent handle, even for Store aliases.
+# An EOF on the control pipe signals shutdown without reopening the agent by PID.
+def stop_on_eof():
+    try:
+        os.read(0, 1)
+    finally:
+        if agent.poll() is None:
+            agent.terminate()
+
+threading.Thread(target=stop_on_eof, daemon=True).start()
 sys.exit(agent.wait())
 """
 
@@ -233,7 +243,7 @@ def launch_agent(job, cmd, env, hidden):
     try:
         job.add(helper)
         helper.stdin.write("1")
-        helper.stdin.close()
+        helper.stdin.flush()
         return helper
     except BaseException:
         helper.kill()
@@ -241,6 +251,38 @@ def launch_agent(job, cmd, env, hidden):
         helper.stdout.close()
         helper.stdin.close()
         raise
+
+
+def close_tunnel(proxy, agent_job, reader):
+    """Stop only this launch's tunnel. A blocked log reader must not hold Waitress open."""
+    if agent_job is not None:
+        try:
+            if proxy is not None:
+                try:
+                    proxy.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    proxy.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            agent_job.close()
+    if proxy is None:
+        return
+    if proxy.poll() is None:
+        proxy.kill()
+    proxy.wait(timeout=3)
+    if reader is not None and reader.is_alive():
+        reader.join(timeout=0.25)
+    # Closing a buffered stream while another thread is reading it can block.
+    if proxy.stdout and (reader is None or not reader.is_alive()):
+        proxy.stdout.close()
+
+
+def read_and_close(fn, stream, sink):
+    with stream:
+        fn(stream, sink)
 
 
 def drain_ngrok(stream, codes):
@@ -297,14 +339,15 @@ def supervise_phone(job, app, tunnel, ngrok, port, key, stop, notify, switches, 
                 job.add(proxy)
             if provider == "ngrok":
                 if proxy.stdout:
-                    reader = threading.Thread(target=drain_ngrok, args=(proxy.stdout, codes), daemon=True)
+                    reader = threading.Thread(target=read_and_close, args=(drain_ngrok, proxy.stdout, codes), daemon=True)
                     reader.start()
                 launch_id = hmac.digest(key.encode(), b"parking-origin-v1", "sha256").hex()
                 threading.Thread(target=check_ngrok, args=(name, origin, done, send, launch_id),
                                  daemon=True).start()
             else:
                 events = queue.Queue()
-                threading.Thread(target=read_tunnel, args=(proxy.stdout, events), daemon=True).start()
+                reader = threading.Thread(target=read_and_close, args=(read_tunnel, proxy.stdout, events), daemon=True)
+                reader.start()
                 threading.Thread(target=monitor_phone, args=(events, {"Cloudflare": proxy}, key, done, send),
                                  daemon=True).start()
             last_good = time.monotonic()
@@ -341,14 +384,7 @@ def supervise_phone(job, app, tunnel, ngrok, port, key, stop, notify, switches, 
             failure = str(exc) if isinstance(exc, LaunchError) else f"{provider} {stage} failed ({code})."
         finally:
             done.set()
-            if agent_job is not None:
-                agent_job.close()
-            if proxy is not None:
-                if agent_job is None and proxy.poll() is None:
-                    proxy.kill()
-                proxy.wait(timeout=5)
-                if proxy.stdout:
-                    proxy.stdout.close()
+            close_tunnel(proxy, agent_job, reader)
         if requested:
             provider, reason = requested, ""
         elif provider == "ngrok" and tunnel:
