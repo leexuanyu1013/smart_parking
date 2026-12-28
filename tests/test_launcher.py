@@ -100,7 +100,7 @@ class LaunchTests(unittest.TestCase):
         job = Mock()
         with patch.object(launcher.subprocess, "Popen", return_value=child) as popen, \
                 patch.object(launcher, "ready", return_value=False), self.assertRaises(launcher.LaunchError):
-            launcher.run(job, ["server"], ["tunnel"], 5000, self.fail, lambda: True)
+            launcher.run(job, ["server"], ["tunnel"], 5000, self.fail, lambda: False)
         popen.assert_called_once()
         job.close.assert_called_once()
 
@@ -245,7 +245,7 @@ time.sleep(10)
         app.poll.return_value = None
         with patch.object(launcher.subprocess, "Popen", return_value=app) as popen, \
                 patch.object(launcher, "ready", return_value=True), redirect_stdout(io.StringIO()) as log:
-            launcher.run(job, ["server"], None, 5000, browser, Mock(side_effect=[False, True]))
+            launcher.run(job, ["server"], None, 5000, browser, Mock(side_effect=[False, False, True]))
         popen.assert_called_once()
         self.assertTrue(browser.call_args.args[0].startswith("http://127.0.0.1:"))
         self.assertIn("Laptop access remains available", log.getvalue())
