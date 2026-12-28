@@ -155,14 +155,14 @@ These are source-level settings, not all environment variables. Review the curre
 
 ## Billing for new entries
 
-On the Admin Dashboard, open **Live Bays & Hardware Deck**, choose **Billing for new entries** above the AI clock, then click **Save billing mode**. The choice persists in SQLite across restarts. Demo charges RM2 per started hour with a one-hour minimum. Real-Time includes two free hours and charges RM2 per started extra hour.
+On the Admin Dashboard, open **Live Bays & Hardware Deck**, choose **Billing for new entries** above the AI clock, then click **Save billing mode**. The choice persists in SQLite across restarts. Demo charges RM2 per started hour with a one-hour minimum. Real-Time is free for stays under two hours. The fee starts at RM2 at exactly two hours and rises by RM2 at each subsequent full hour.
 
 | Mode | One billed hour | Fee for 10 real minutes |
 | --- | --- | --- |
 | Demo | 10 seconds | RM120 |
 | Real-Time | 60 minutes | RM0 |
 
-Duration is shown as hours, minutes and seconds. Real-Time checkout at 02:00:00 costs RM0, 02:00:01 through 03:00:00 costs RM2, and 03:00:01 costs RM4. The exit scan freezes the fee. Existing pending and completed fees are preserved.
+Duration is shown as hours, minutes and seconds. Real-Time checkout at 01:59:59 costs RM0, 02:00:00 through 02:59:59 costs RM2, 03:00:00 through 03:59:59 costs RM4, and 04:00:00 costs RM6. The exit scan freezes the fee. Existing pending and completed fees are preserved.
 
 Free checkouts skip payment and authorize exit. The bay stays occupied until exit clearance. The database uses PAID as the existing settlement flag for a zero balance, with a zero fee and no payment timestamp. The dashboard shows FREE. Exclude zero fees when counting paid transactions.
 
