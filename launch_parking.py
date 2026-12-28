@@ -206,10 +206,47 @@ def check_ngrok(name, origin, done, send, launch_id):
             return
 
 
+# Store-installed ngrok can reject assignment to a job after it starts.
+# Gate child creation on successful supervision of a normal Python process.
+# Use python.exe (even from pythonw) with redirected streams and no shell.
+_AGENT_HELPER = """
+import subprocess, sys
+if sys.stdin.buffer.read(1) != b'1':
+    sys.exit(120)
+try:
+    agent = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
+except OSError as exc:
+    print('AGENT_START_ERROR_' + str(getattr(exc, 'winerror', None) or exc.errno), flush=True)
+    sys.exit(121)
+sys.exit(agent.wait())
+"""
+
+
+def launch_agent(job, cmd, env, hidden):
+    python = Path(sys.executable)
+    if python.name.lower() == "pythonw.exe":
+        python = python.with_name("python.exe")
+    helper = subprocess.Popen(
+        [str(python), "-I", "-c", _AGENT_HELPER, *cmd],
+        cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **hidden)
+    try:
+        job.add(helper)
+        helper.stdin.write("1")
+        helper.stdin.close()
+        return helper
+    except BaseException:
+        helper.kill()
+        helper.wait(timeout=5)
+        helper.stdout.close()
+        helper.stdin.close()
+        raise
+
+
 def drain_ngrok(stream, codes):
     """Keep only a public error code. Never display agent logs or credentials."""
     for line in stream:
-        match = re.search(r"\bERR_NGROK_[0-9]{1,10}\b", line)
+        match = re.search(r"\b(?:ERR_NGROK_|AGENT_START_ERROR_)[0-9]{1,10}\b", line)
         if match and not codes:
             codes.append(match.group())
 
@@ -223,6 +260,7 @@ def supervise_phone(job, app, tunnel, ngrok, port, key, stop, notify, switches, 
     provider = "ngrok" if ngrok else "Cloudflare"
     reason = "" if ngrok else "ngrok not found. "
     while True:
+        agent_job = None
         codes = []
         reader = None
         detail = "No matching endpoint on port 4040"
@@ -248,11 +286,15 @@ def supervise_phone(job, app, tunnel, ngrok, port, key, stop, notify, switches, 
                 if not tunnel:
                     raise LaunchError("Cloudflare not found.")
                 cmd = [*tunnel, "tunnel", "--no-autoupdate", "--url", origin]
-            proxy = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                                     errors="replace", **hidden)
-            job.add(proxy)
+            if provider == "ngrok" and isinstance(job, WindowsJob):
+                # Switching providers must stop the agent tree without closing Waitress.
+                agent_job = WindowsJob()
+                proxy = launch_agent(agent_job, cmd, env, hidden)
+            else:
+                proxy = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         text=True, encoding="utf-8", errors="replace", **hidden)
+                job.add(proxy)
             if provider == "ngrok":
                 if proxy.stdout:
                     reader = threading.Thread(target=drain_ngrok, args=(proxy.stdout, codes), daemon=True)
@@ -299,8 +341,10 @@ def supervise_phone(job, app, tunnel, ngrok, port, key, stop, notify, switches, 
             failure = str(exc) if isinstance(exc, LaunchError) else f"{provider} {stage} failed ({code})."
         finally:
             done.set()
+            if agent_job is not None:
+                agent_job.close()
             if proxy is not None:
-                if proxy.poll() is None:
+                if agent_job is None and proxy.poll() is None:
                     proxy.kill()
                 proxy.wait(timeout=5)
                 if proxy.stdout:
