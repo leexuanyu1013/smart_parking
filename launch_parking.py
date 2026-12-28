@@ -101,14 +101,14 @@ def server_command():
     return [sys.executable, "-u", "serve_waitress.py"]
 
 
-def ready(port, key):
+def ready(port, key, cookie="__Host-parking-demo"):
     conn = http.client.HTTPConnection(LOCAL, port, timeout=1)
     try:
         conn.request("GET", "/api/status")
         if conn.getresponse().status != 403:
             return False
         conn.close()
-        conn.request("GET", "/api/status", headers={"Cookie": "__Host-parking-demo=" + key})
+        conn.request("GET", "/api/status", headers={"Cookie": cookie + "=" + key})
         response = conn.getresponse()
         if response.status != 200:
             return False
@@ -158,11 +158,69 @@ def tunnel_url(events, children, timeout=90):
     raise LaunchError("Cloudflare did not register. Check Internet, cloudflared version and config.yaml.")
 
 
+def phone_status(url):
+    """Probe the guarded route without sending either private invitation."""
+    if not LINK.fullmatch(url):
+        return "Invalid tunnel hostname"
+    conn = http.client.HTTPSConnection(url.removeprefix("https://").rstrip("/"), timeout=5)
+    try:
+        conn.request("GET", "/api/status", headers={"Cache-Control": "no-cache"})
+        response = conn.getresponse()
+        if response.status == 403 and b"full private link" in response.read(512):
+            return "ready"
+        return f"Unexpected HTTP response ({response.status})"
+    except socket.gaierror:
+        return "DNS lookup failed"
+    except (OSError, http.client.HTTPException):
+        return "HTTPS connection failed"
+    finally:
+        conn.close()
+
+
+def monitor_phone(events, children, key, done):
+    try:
+        url = tunnel_url(events, children)
+    except LaunchError as exc:
+        if not done.is_set():
+            print("[PHONE]", exc, "Laptop access remains available.")
+        return
+    for attempt in range(1, 21):
+        if done.is_set():
+            return
+        status = phone_status(url)
+        if done.is_set():
+            return
+        if status == "ready":
+            print("\n[PHONE READY] Private HTTPS link. Open once per phone browser.")
+            print(url + "/?invite=" + key)
+            print("After opening, use /scan or /admin on the same site. Keep the link private.")
+            return
+        if attempt in (1, 6, 12):
+            print(f"[PHONE] {status}. Retrying in the background. Laptop access is ready.")
+        if done.wait(3):
+            return
+    if status == "DNS lookup failed":
+        print("[PHONE UNVERIFIED] Laptop DNS failed. Try this private link on mobile data.")
+        print(url + "/?invite=" + key)
+    else:
+        print(f"[PHONE] {status}. Try a different network or restart for a new tunnel.")
+    print("Laptop access remains available. Do not refresh an old Cloudflare tab.")
+
+
 def run(job, server, tunnel, port, open_browser, stop):
     key = secrets.token_urlsafe(32)
+    laptop_key = secrets.token_urlsafe(32)
+    done = threading.Event()
     children = {}
     try:
-        env = dict(os.environ, PARKING_LAUNCH_INVITE=key, HOST=LOCAL, PORT=str(port),
+        with socket.socket() as sock:
+            sock.bind((LOCAL, 0))
+            laptop_port = sock.getsockname()[1]
+            if laptop_port == port:
+                with socket.socket() as alternate:
+                    alternate.bind((LOCAL, 0))
+                    laptop_port = alternate.getsockname()[1]
+        env = dict(os.environ, PARKING_LAPTOP_KEY=laptop_key, PARKING_LAPTOP_PORT=str(laptop_port), PARKING_LAUNCH_INVITE=key, HOST=LOCAL, PORT=str(port),
                    TRUST_PROXY="1", COOKIE_SECURE="1", USE_HTTPS="0", PYTHONUNBUFFERED="1")
         print("[1/2] Starting Waitress in simulation mode...")
         app = children["Parking server"] = subprocess.Popen(
@@ -172,35 +230,46 @@ def run(job, server, tunnel, port, open_browser, stop):
             app.stdin.write(b"run\r\n")
         app.stdin.close()
         deadline = time.monotonic() + 60
-        while not ready(port, key):
+        while not (ready(port, key) and ready(laptop_port, laptop_key, "parking-local-access")):
             check_children(children)
             if time.monotonic() >= deadline:
                 raise LaunchError("Waitress did not pass the private access check. Tunnel was not started.")
             time.sleep(0.25)
 
-        print("[2/2] Connecting Cloudflare Quick Tunnel...")
-        public_env = {k: v for k, v in os.environ.items() if k.upper() not in
-                      {"ADMIN_PASSWORD", "FLASK_SECRET_KEY", "BLYNK_TOKEN", "PARKING_LAUNCH_INVITE"}}
-        proxy = children["Cloudflare"] = subprocess.Popen(
-            [*tunnel, "tunnel", "--no-autoupdate", "--url", f"http://{LOCAL}:{port}"],
-            cwd=ROOT, env=public_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
-        job.add(proxy)
-        events = queue.Queue()
-        threading.Thread(target=read_tunnel, args=(proxy.stdout, events), daemon=True).start()
-        invite = tunnel_url(events, children) + "/?invite=" + key
-        print("\nPRIVATE DEMO LINK - open once per browser. Keep it out of screenshots.")
-        print(invite)
-        print("\nAfter opening, use /admin or /scan on the same site.")
+        local_link = f"http://{LOCAL}:{laptop_port}/?invite={laptop_key}"
+        print("[LAPTOP READY] Private local link. Do not share or screenshot it.")
+        print(local_link)
         print("Keep this window open. Press Q here to stop both services.")
         try:
-            open_browser(invite)
+            open_browser(local_link)
         except OSError:
-            print("Browser did not open. Copy the full link above.")
+            print("Browser did not open. Copy the full laptop link above.")
+        try:
+            if not tunnel:
+                raise LaunchError("cloudflared.exe was not found.")
+            print("[2/2] Connecting Cloudflare Quick Tunnel...")
+            public_env = {k: v for k, v in os.environ.items() if k.upper() not in
+                          {"ADMIN_PASSWORD", "FLASK_SECRET_KEY", "BLYNK_TOKEN", "PARKING_LAUNCH_INVITE", "PARKING_LAPTOP_KEY"}}
+            proxy = children["Cloudflare"] = subprocess.Popen(
+                [*tunnel, "tunnel", "--no-autoupdate", "--url", f"http://{LOCAL}:{port}"],
+                cwd=ROOT, env=public_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+            job.add(proxy)
+            events = queue.Queue()
+            threading.Thread(target=read_tunnel, args=(proxy.stdout, events), daemon=True).start()
+            threading.Thread(target=monitor_phone, args=(events, children.copy(), key, done),
+                             daemon=True).start()
+        except (LaunchError, OSError) as exc:
+            print("[PHONE]", exc, "Laptop access remains available.")
         while not stop():
-            check_children(children)
+            check_children({"Parking server": app})
+            if "Cloudflare" in children and children["Cloudflare"].poll() is not None:
+                done.set()
+                print("[PHONE] Cloudflare stopped. Laptop access remains available.")
+                children.pop("Cloudflare").stdout.close()
             time.sleep(0.25)
     finally:
+        done.set()
         job.close()
         for child in reversed(list(children.values())):
             if child.poll() is None:
@@ -215,11 +284,10 @@ def main():
         raise LaunchError("Use launch.cmd on Windows.")
     import msvcrt
     path = os.environ.get("CLOUDFLARED_EXE") or shutil.which("cloudflared.exe")
-    if not path or not Path(path).is_file():
-        raise LaunchError("Install cloudflared.exe on PATH or set CLOUDFLARED_EXE to its full path.")
+    tunnel = [str(Path(path).resolve())] if path and Path(path).is_file() else None
     port = check_port(os.getenv("PORT", "5000"))
     server = server_command()
-    run(WindowsJob(), server, [str(Path(path).resolve())], port, os.startfile,
+    run(WindowsJob(), server, tunnel, port, os.startfile,
         lambda: msvcrt.kbhit() and msvcrt.getwch().lower() == "q")
 
 
