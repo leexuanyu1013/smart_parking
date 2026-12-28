@@ -1,0 +1,304 @@
+"""Local desktop interface for the Windows parking launcher."""
+import os
+import queue
+import sys
+import threading
+import time
+
+import qrcode
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPixmap
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QPushButton,
+                                QVBoxLayout, QWidget)
+
+import launch_parking as launcher
+
+GOLD, GREEN, MUTED, RED = "#ffc329", "#52df9a", "#a5afbf", "#ff8888"
+STYLE = """
+QWidget { background:#0b0e13;color:#f4f6fa;font-size:14px }
+QLabel { background:transparent }
+QFrame#card { background:#131821;border:1px solid #2b323e;border-radius:16px }
+QLabel#tag { color:#ffc329;font-weight:700;font-size:12px;letter-spacing:1px }
+QLabel#title { font-weight:800;font-size:24px;letter-spacing:0.6px }
+QLabel#sub { color:#a5afbf;font-size:13px }
+QLabel#service { font-size:18px;font-weight:700 }
+QLabel#badge { border:1px solid #755d29;background:#271f10;color:#ffd263;
+               padding:6px 10px;border-radius:12px;font-size:11px;font-weight:700 }
+QFrame#line { background:#303744;border:none }
+QPushButton { background:#212834;border:1px solid #394453;border-radius:9px;
+              color:#f6f7fa;font-weight:600;min-height:39px;padding:0 14px }
+QPushButton:hover { background:#303b4b }
+QPushButton:focus { border:1px solid #ffd45e }
+QPushButton#primary { background:#ffc329;color:#14110a;border:none;font-weight:700 }
+QPushButton#primary:hover { background:#ffd65a }
+QPushButton#stop { background:#221719;border:1px solid #713536;color:#ffaba7 }
+QPushButton#stop:hover { background:#472024 }
+QPushButton:disabled,QPushButton#primary:disabled { background:#1e242d;color:#717c8c;border:none }
+"""
+
+
+def qr_pixmap(link, size=244):
+    """Use whole pixels per module, four quiet modules and no external QR service."""
+    code = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, border=4)
+    code.add_data(link)
+    matrix = code.get_matrix()
+    side = len(matrix)
+    pixels = bytes(0 if dark else 255 for row in matrix for dark in row)
+    image = QImage(pixels, side, side, side, QImage.Format_Grayscale8)
+    return QPixmap.fromImage(image).scaledToWidth(side * (size // side), Qt.FastTransformation)
+
+
+def brand():
+    icon = QPixmap(52, 52)
+    icon.fill(Qt.transparent)
+    painter = QPainter(icon)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setBrush(QColor(GOLD))
+    painter.setPen(Qt.NoPen)
+    painter.drawRoundedRect(0, 0, 52, 52, 12, 12)
+    painter.setPen(QColor("#111217"))
+    font = QFont(QApplication.font())
+    font.setPixelSize(34)
+    font.setWeight(QFont.Black)
+    painter.setFont(font)
+    painter.drawText(icon.rect(), Qt.AlignCenter, "P")
+    painter.end()
+    return icon
+
+
+def label(text, name=""):
+    node = QLabel(text)
+    node.setTextFormat(Qt.PlainText)
+    node.setObjectName(name)
+    return node
+
+
+def button(text, action, name=""):
+    node = QPushButton(text)
+    node.setObjectName(name)
+    node.clicked.connect(action)
+    node.setCursor(Qt.PointingHandCursor)
+    return node
+
+
+def card(parent):
+    frame = QFrame()
+    frame.setObjectName("card")
+    parent.addWidget(frame, 1)
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(22, 18, 22, 18)
+    layout.setSpacing(9)
+    return layout
+
+
+def service(layout, name):
+    row = QHBoxLayout()
+    row.addWidget(label(name, "service"))
+    row.addStretch()
+    status = label("")
+    row.addWidget(status)
+    layout.addLayout(row)
+    detail = label("", "sub")
+    detail.setWordWrap(True)
+    detail.setMinimumHeight(42)
+    layout.addWidget(detail)
+    return status, detail
+
+
+def set_status(pair, value, color, detail):
+    status, note = pair
+    status.setStyleSheet(f"color:{color};font-weight:700;font-size:12px")
+    status.setText("●  " + value.upper())
+    note.setText(detail)
+
+
+class Panel(QWidget):
+    def __init__(self, start=launcher.start):
+        super().__init__()
+        self.setWindowTitle("Smart Parking | Control Panel")
+        self.setStyleSheet(STYLE)
+        self.setMinimumWidth(750)
+        self.resize(808, 570)
+        self.stop_event = threading.Event()
+        self.events = queue.Queue()
+        self.local = self.phone = ""
+        self.visible_code = True
+        self.ended = self.disconnected = False
+        self.started = time.monotonic()
+
+        main = QVBoxLayout(self)
+        main.setContentsMargins(24, 20, 24, 18)
+        main.setSpacing(16)
+        header = QHBoxLayout()
+        logo = label("")
+        logo.setPixmap(brand())
+        self.setWindowIcon(QIcon(logo.pixmap()))
+        header.addWidget(logo)
+        header.addSpacing(6)
+        titles = QVBoxLayout()
+        titles.setSpacing(1)
+        titles.addWidget(label("SMART PARKING", "title"))
+        titles.addWidget(label("CONTROL PANEL", "tag"))
+        header.addLayout(titles)
+        header.addStretch()
+        header.addWidget(label("SIMULATION", "badge"))
+        main.addLayout(header)
+        columns = QHBoxLayout()
+        columns.setSpacing(16)
+        main.addLayout(columns, 1)
+        left = card(columns)
+        left.addWidget(label("SERVICE STATUS", "tag"))
+        left.addSpacing(8)
+        self.waitress = service(left, "Waitress")
+        self.open_btn = button("Open laptop website", self.open_local, "primary")
+        self.open_btn.setEnabled(False)
+        left.addWidget(self.open_btn)
+        left.addStretch()
+        line = QFrame()
+        line.setObjectName("line")
+        line.setFixedHeight(1)
+        left.addWidget(line)
+        left.addStretch()
+        self.cloudflare = service(left, "Cloudflare")
+        self.copy_btn = button("Copy phone link", self.copy)
+        self.copy_btn.setEnabled(False)
+        left.addWidget(self.copy_btn)
+        set_status(self.waitress, "Starting", GOLD, "Checking the local parking server…")
+        set_status(self.cloudflare, "Waiting", MUTED, "Waiting for Waitress.")
+        right = card(columns)
+        row = QHBoxLayout()
+        row.addWidget(label("PHONE ACCESS", "tag"))
+        row.addStretch()
+        self.toggle_btn = button("Hide QR", self.toggle)
+        self.toggle_btn.setEnabled(False)
+        row.addWidget(self.toggle_btn)
+        right.addLayout(row)
+        self.code = label("Waiting for a phone link…")
+        self.code.setFixedSize(250, 250)
+        self.code.setAlignment(Qt.AlignCenter)
+        right.addWidget(self.code, 1, Qt.AlignCenter)
+        self.draw_code()
+        self.hint = label("Scan with your phone camera to open the website.", "sub")
+        self.hint.setWordWrap(True)
+        self.hint.setAlignment(Qt.AlignCenter)
+        self.hint.setMinimumHeight(38)
+        right.addWidget(self.hint)
+        footer = QHBoxLayout()
+        self.footer = label("Keep this window open during the demo.", "sub")
+        self.footer.setWordWrap(True)
+        footer.addWidget(self.footer, 1)
+        self.stop_btn = button("Stop server", self.close, "stop")
+        footer.addWidget(self.stop_btn)
+        main.addLayout(footer)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.poll)
+        self.timer.start(125)
+        self.worker = threading.Thread(target=self.supervise, args=(start,), daemon=True)
+        self.worker.start()
+
+    def supervise(self, start):
+        def send(kind, message, link):
+            self.events.put((kind, message, link))
+        try:
+            start(self.stop_event.is_set, send)
+        except (launcher.LaunchError, OSError) as exc:
+            send("error", str(exc), "")
+        except Exception:
+            send("error", "Run launch.cmd console to see startup diagnostics.", "")
+        finally:
+            send("ended", "", "")
+
+    def poll(self):
+        while True:
+            try:
+                kind, message, link = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "ended":
+                self.ended = True
+                self.timer.stop()
+                if self.stop_event.is_set():
+                    self.close()
+                    return
+                self.stop_btn.setText("Close")
+            elif kind == "error":
+                self.local = ""
+                self.open_btn.setEnabled(False)
+                set_status(self.waitress, "Stopped", RED, message)
+                self.update_phone("disconnected", "Server stopped.", "")
+                self.footer.setText("Close this window and relaunch after correcting the error.")
+            elif kind == "laptop":
+                self.local = link
+                self.open_btn.setEnabled(True)
+                set_status(self.waitress, "Online", GREEN, "Laptop website ready. Local access works without Cloudflare.")
+                set_status(self.cloudflare, "Connecting", GOLD, "Checking the new HTTPS address…")
+            elif not self.disconnected:
+                self.update_phone(kind, message, link)
+        if not self.ended and not self.stop_event.is_set():
+            seconds = int(time.monotonic() - self.started)
+            self.footer.setText(f"{seconds//3600:02}:{seconds//60%60:02}:{seconds%60:02}   •   Keep this window open. Hide the QR before sharing your screen.")
+
+    def update_phone(self, kind, message, link):
+        self.disconnected = kind == "disconnected"
+        if kind == "ready":
+            set_status(self.cloudflare, "Ready", GREEN, "Private HTTPS link verified for this launch.")
+        elif kind == "unverified":
+            set_status(self.cloudflare, "Unverified", GOLD, "Laptop DNS failed. Try scanning on mobile data with Wi-Fi off.")
+        elif kind == "checking":
+            set_status(self.cloudflare, "Retrying", GOLD, message)
+        else:
+            set_status(self.cloudflare, "Offline", RED, message)
+        if self.phone != link:
+            self.phone = link
+            self.copy_btn.setEnabled(bool(link))
+            self.toggle_btn.setEnabled(bool(link))
+            self.draw_code()
+
+    def draw_code(self):
+        if self.phone and self.visible_code:
+            self.code.setStyleSheet("background:white;border-radius:8px")
+            self.code.setPixmap(qr_pixmap(self.phone))
+        else:
+            self.code.setStyleSheet("background:#0b1017;border:1px dashed #445064;border-radius:10px;color:#adb8ca")
+            self.code.setText("QR hidden" if not self.visible_code else "Waiting for a phone link…")
+        self.toggle_btn.setText("Hide QR" if self.visible_code else "Show QR")
+
+    def toggle(self):
+        self.visible_code = not self.visible_code
+        self.draw_code()
+
+    def open_local(self):
+        if self.local:
+            try:
+                os.startfile(self.local)
+            except OSError:
+                self.waitress[1].setText("Unable to open your default browser. Check Windows settings.")
+
+    def copy(self):
+        if self.phone:
+            QApplication.clipboard().setText(self.phone)
+            self.copy_btn.setText("Copied")
+            QTimer.singleShot(1800, self.reset_copy)
+
+    def reset_copy(self):
+        self.copy_btn.setText("Copy phone link")
+
+    def closeEvent(self, event):
+        if self.ended:
+            event.accept()
+            return
+        event.ignore()
+        self.stop_event.set()
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.setText("Stopping…")
+        self.footer.setText("Stopping Waitress and Cloudflare…")
+        self.code.clear()
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setFont(QFont("Segoe UI"))
+    window = Panel()
+    window.show()
+    sys.exit(app.exec())
