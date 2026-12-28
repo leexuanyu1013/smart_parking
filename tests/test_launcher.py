@@ -1,5 +1,8 @@
 """No public tunnel, real credentials, parking database or hardware required."""
 import io
+import http.cookiejar
+import urllib.request
+import threading
 import os
 from pathlib import Path
 import queue
@@ -127,13 +130,35 @@ print('INF | https://local-test.trycloudflare.com |', flush=True)
 print('INF Registered tunnel connection', flush=True)
 time.sleep(10)
 """ % port
-        browser = Mock()
+        def open_local(url):
+            self.assertRegex(url, r"^http://127\.0\.0\.1:\d+/\?invite=[\w-]{43}$")
+            cookies = http.cookiejar.CookieJar()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                                 urllib.request.HTTPCookieProcessor(cookies))
+            with opener.open(url, timeout=5) as page:
+                self.assertEqual(page.status, 200)
+                self.assertNotIn("invite", page.url)
+                login = page.url + "admin/login"
+            with opener.open(login, timeout=5) as page:
+                self.assertEqual(page.status, 200)
+            self.assertTrue({"parking-local-session","parking-local-access"} <= {c.name for c in cookies})
+            self.assertFalse(launcher.ready(port, url.split("=")[1], "parking-local-access"))
+
+        browser = Mock(side_effect=open_local)
+        probe = threading.Event()
+        def check(url):
+            probe.set()
+            return "ready"
+        import time
+        until = time.monotonic() + 10
         job = Mock()
         with patch.dict(os.environ, ADMIN_PASSWORD="fake", FLASK_SECRET_KEY="fake", BLYNK_TOKEN="fake"), \
-                redirect_stdout(io.StringIO()):
+                patch.object(launcher, "phone_status", side_effect=check), redirect_stdout(io.StringIO()) as log:
             launcher.run(job, [sys.executable, "-c", script], [sys.executable, "-c", stub],
-                         port, browser, lambda: True)
-        self.assertRegex(browser.call_args.args[0], r"^https://local-test\.trycloudflare\.com/\?invite=[\w-]{43}$")
+                         port, browser, lambda: "[PHONE READY]" in log.getvalue() or time.monotonic() > until)
+        browser.assert_called_once()
+        self.assertTrue(probe.is_set())
+        self.assertIn("https://local-test.trycloudflare.com/?invite=", log.getvalue())
         self.assertEqual(job.add.call_count, 2)
         job.close.assert_called_once()
         for call in job.add.call_args_list:
@@ -159,3 +184,69 @@ time.sleep(10)
                 finally:
                     job.close()
                 proc.wait(timeout=5)
+
+    def test_nxdomain_then_recovery(self):
+        events = queue.Queue()
+        launcher.read_tunnel(["https://new.trycloudflare.com", "Registered tunnel connection"], events)
+        done = Mock()
+        done.is_set.return_value = done.wait.return_value = False
+        with patch.object(launcher.http.client, "HTTPSConnection") as connection, redirect_stdout(io.StringIO()) as log:
+            client = connection.return_value
+            client.request.side_effect = [socket.gaierror(), None]
+            client.getresponse.return_value.status = 403
+            client.getresponse.return_value.read.return_value = b"Open the full private link shown in the parking launcher."
+            launcher.monitor_phone(events, {}, "test-key", done)
+        self.assertIn("DNS lookup failed", log.getvalue())
+        self.assertIn("[PHONE READY]", log.getvalue())
+        self.assertEqual(client.request.call_count, 2)
+        self.assertNotIn("test-key", str(client.request.call_args_list))
+
+    def test_persistent_dns_failure_does_not_announce_ready(self):
+        done = Mock()
+        done.is_set.return_value = done.wait.return_value = False
+        with patch.object(launcher, "tunnel_url", return_value="https://bad.trycloudflare.com"), \
+                patch.object(launcher, "phone_status", return_value="DNS lookup failed"), \
+                redirect_stdout(io.StringIO()) as log:
+            launcher.monitor_phone(None, {}, "test-key", done)
+        self.assertIn("Laptop access remains available", log.getvalue())
+        self.assertIn("[PHONE UNVERIFIED]", log.getvalue())
+        self.assertNotIn("[PHONE READY]", log.getvalue())
+
+    def test_no_redirect_or_unrelated_origin_is_accepted(self):
+        with patch.object(launcher.http.client, "HTTPSConnection") as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 302
+            self.assertNotEqual(launcher.phone_status("https://new.trycloudflare.com"), "ready")
+            response.status = 403
+            response.read.return_value = b"unrelated"
+            self.assertNotEqual(launcher.phone_status("https://new.trycloudflare.com"), "ready")
+            self.assertNotEqual(launcher.phone_status("https://example.org"), "ready")
+            self.assertEqual(connection.call_count, 2)
+
+    def test_access_links_are_not_interchangeable(self):
+        app = Flask(__name__)
+        app.config.update(SECRET_KEY="test", SESSION_COOKIE_SECURE=True)
+        entry.configure_demo_access(app, "phone-key", "local-key")
+        browser = app.test_client()
+        local = {"parking.laptop": True}
+        self.assertEqual(browser.get("/?invite=local-key").status_code, 403)
+        self.assertEqual(browser.get("/?invite=phone-key", environ_overrides=local).status_code, 403)
+        r = browser.get("/?invite=phone-key", base_url="https://localhost")
+        self.assertIn("Secure", r.headers["Set-Cookie"])
+        self.assertEqual(browser.get("/", environ_overrides=local).status_code, 403)
+        r = browser.get("/?invite=local-key", environ_overrides=local)
+        self.assertNotIn("Secure", r.headers["Set-Cookie"])
+        self.assertIn("HttpOnly", r.headers["Set-Cookie"])
+
+    def test_missing_cloudflare_keeps_laptop_open(self):
+        job = Mock()
+        browser = Mock()
+        app = Mock()
+        app.poll.return_value = None
+        with patch.object(launcher.subprocess, "Popen", return_value=app) as popen, \
+                patch.object(launcher, "ready", return_value=True), redirect_stdout(io.StringIO()) as log:
+            launcher.run(job, ["server"], None, 5000, browser, Mock(side_effect=[False, True]))
+        popen.assert_called_once()
+        self.assertTrue(browser.call_args.args[0].startswith("http://127.0.0.1:"))
+        self.assertIn("Laptop access remains available", log.getvalue())
+        job.close.assert_called_once()
