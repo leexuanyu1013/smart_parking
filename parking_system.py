@@ -32,7 +32,7 @@ BAUD_RATE = 115200
 IR_ACTIVE_LEVEL = 1         # 1 if STM32 sends 1=detected; change to 0 if raw active-LOW LM393
 
 FLASK_HOST = "127.0.0.1"    # Laptop-only safe default; use "0.0.0.0" only if phone needs LAN
-DEMO_TIME_SCALE = True      # True: 10 real seconds = 60 demo minutes (1 billed hour)
+DEMO_TIME_SCALE = True      # Initial billing setting on first database upgrade only
 RATE_PER_HOUR = 2.00
 PENDING_ENTRY_TIMEOUT_SEC = 60
 
@@ -288,6 +288,14 @@ def get_conn():
 _history_table = "occupancy_history"
 
 
+def demo_billing_enabled():
+    conn = get_conn()
+    try:
+        return conn.execute("SELECT mode FROM billing_settings WHERE id=1").fetchone()[0] == "demo"
+    finally:
+        conn.close()
+
+
 def init_db():
     conn = get_conn()
     try:
@@ -326,6 +334,16 @@ def init_db():
 
         # Safe migrations for existing parking.db created with earlier schemas
         cols = {row[1] for row in conn.execute("PRAGMA table_info(parking_sessions)").fetchall()}
+        # Existing installations used one fixed scale. Preserve it for prior entries.
+        initial_mode = "demo" if DEMO_TIME_SCALE else "real"
+        conn.execute("""CREATE TABLE IF NOT EXISTS billing_settings (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            mode TEXT NOT NULL CHECK(mode IN ('demo','real'))
+        )""")
+        conn.execute("INSERT OR IGNORE INTO billing_settings(id, mode) VALUES (1, ?)", (initial_mode,))
+        if "billing_mode" not in cols:
+            conn.execute(f"""ALTER TABLE parking_sessions ADD COLUMN billing_mode
+                TEXT NOT NULL DEFAULT '{initial_mode}' CHECK(billing_mode IN ('demo','real'))""")
         if "billing_time" not in cols:
             conn.execute("ALTER TABLE parking_sessions ADD COLUMN billing_time TEXT")
             conn.execute(
@@ -644,7 +662,8 @@ def log_ai_prediction(
                 effective_hour, hour_clamped, pred_occ_pct, pred_bays,
                 prob_full_pct, risk_label, sim_mode, forecast_source,
                 target_epoch, history_status, evaluation_status)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT mode='demo' FROM billing_settings WHERE id=1),
+                       ?, ?, ?, 'PENDING')""",
             (
                 datetime.fromtimestamp(issued).strftime("%Y-%m-%d %H:%M:%S"),
                 horizon_min,
@@ -656,7 +675,6 @@ def log_ai_prediction(
                 pred_bays,
                 prob_full_pct,
                 risk_label,
-                int(DEMO_TIME_SCALE),
                 occupancy_source(),
                 issued + 60 * horizon_min,
                 history_status,
@@ -1129,8 +1147,8 @@ def record_entry(vehicle_id: str, bay_num: int) -> bool:
                 return False
             cur = conn.execute(
                 """INSERT INTO parking_sessions
-                   (vehicle_id, bay_number, entry_time, payment_status, session_status)
-                   VALUES (?, ?, ?, 'UNPAID', 'ACTIVE')""",
+                   (vehicle_id, bay_number, entry_time, payment_status, session_status, billing_mode)
+                   VALUES (?, ?, ?, 'UNPAID', 'ACTIVE', (SELECT mode FROM billing_settings WHERE id=1))""",
                 (vehicle_id, bay_num, now_str),
             )
             sid = cur.lastrowid
@@ -1217,8 +1235,8 @@ def handle_hardware_entry_scan(vehicle_id: str) -> bool:
                 return False
             cur = conn.execute(
                 """INSERT INTO parking_sessions
-                   (vehicle_id, bay_number, entry_time, payment_status, session_status)
-                   VALUES (?, NULL, ?, 'UNPAID', 'ACTIVE')""",
+                   (vehicle_id, bay_number, entry_time, payment_status, session_status, billing_mode)
+                   VALUES (?, NULL, ?, 'UNPAID', 'ACTIVE', (SELECT mode FROM billing_settings WHERE id=1))""",
                 (vehicle_id, now_str),
             )
             sid = cur.lastrowid
@@ -1439,9 +1457,14 @@ def prepare_exit(vehicle_id: str) -> bool:
 
             billing_dt = datetime.now()
             elapsed_sec = max(1.0, (billing_dt - entry_dt).total_seconds())
-            raw_mins = (elapsed_sec / 10.0) * 60.0 if DEMO_TIME_SCALE else (elapsed_sec / 60.0)
-            duration_mins = round(raw_mins, 1)
-            started_hours = max(1, math.ceil(duration_mins / 60.0))
+            if row["billing_mode"] == "demo":
+                duration_mins = round((elapsed_sec / 10.0) * 60.0, 1)
+                started_hours = max(1, math.ceil(duration_mins / 60.0))
+            else:
+                # Entry and cutoff timestamps are stored to the second.
+                seconds = int(elapsed_sec)
+                duration_mins = round(seconds / 60.0, 1)
+                started_hours = math.ceil(seconds / 3600)
             fee = started_hours * RATE_PER_HOUR
             hrs = int(duration_mins // 60)
             mins = int(duration_mins % 60)
@@ -2450,7 +2473,7 @@ HTML = """
         <span id="live-pill" class="pill pill-live"><span class="pill-dot"></span>Live</span>
         {% set _r = (state.ai_risk or '')|upper %}
         <span id="risk-pill" class="pill {{ 'pill-risk-high' if ('HIGH' in _r or 'FULL' in _r) else ('pill-risk-med' if ('MED' in _r or 'MOD' in _r) else ('pill-risk-low' if 'LOW' in _r else '')) }}"><span class="pill-dot"></span>AI: {{ state.ai_risk }}</span>
-        <span id="mode-pill" class="pill pill-gold">{{ "DEMO (10s = 1hr)" if demo else "REAL TIME" }}</span>
+        <span id="mode-pill" class="pill pill-gold">New entries · {{ "DEMO (10s = 1hr)" if demo else "REAL TIME" }}</span>
         <span id="serial-pill" class="pill">Serial: {{ "LIVE" if use_serial else "SIM" }}</span>
       </div>
     </section>
@@ -2598,6 +2621,16 @@ HTML = """
           <div class="hud-row"><span>Deck Load</span><b id="hud-occ">{{ (4 - state.free_slots) ~ ' / 4 OCC' }}</b></div>
         </div>
       </div>
+      <form class="form-row" method="post" action="/admin/billing-mode" data-form="clock">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="billing-mode">Billing for new entries</label>
+        <select id="billing-mode" name="billing_mode" aria-describedby="billing-help">
+          <option value="demo" {{ 'selected' if demo else '' }}>Demo (10s = 1 hour)</option>
+          <option value="real" {{ 'selected' if not demo else '' }}>Real-Time (60 min = 1 hour)</option>
+        </select>
+        <button class="btn" type="submit">Save billing mode</button>
+      </form>
+      <p class="action-text" id="billing-help">RM {{ "%.2f"|format(hourly_rate) }} per started hour. Existing sessions keep their mode. The AI clock is independent.</p>
       <form class="form-row" method="post" action="/set_hour" data-form="clock">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <label for="sim-hour-select">Clock for AI test</label>
@@ -2720,7 +2753,7 @@ HTML = """
               <td>{{ r.bay_number if r.bay_number is not none else 'Pending' }}</td>
               <td>{{ r.entry_time }}</td><td>{{ r.billing_time or '-' }}</td><td>{{ r.payment_time or '-' }}</td>
               <td>{{ r.exit_time or '-' }}</td><td>{{ r.cancelled_at or '-' }}</td>
-              <td>{% if r.session_status == 'ACTIVE' %}<span class="live-dur" data-entry-ms="{{ r.entry_ms }}">calculating...</span>{% else %}{{ '%.1f'|format(r.duration_minutes) if r.duration_minutes is not none else '-' }}{% endif %}</td>
+              <td>{% if r.session_status == 'ACTIVE' %}<span class="live-dur" data-billing="{{ r.billing_mode }}" data-entry-ms="{{ r.entry_ms }}">calculating...</span>{% else %}{{ '%.1f'|format(r.duration_minutes) if r.duration_minutes is not none else '-' }}{% endif %}<br><small>{{ 'Demo' if r.billing_mode == 'demo' else 'Real-Time' }}</small></td>
               <td>{{ '%.2f'|format(r.parking_fee) if r.parking_fee is not none else '-' }}</td>
               <td>{{ r.payment_status }}</td>
               <td><span class="badge st-{{ r.session_status }}">{{ r.session_status }}</span></td>
@@ -2860,7 +2893,7 @@ HTML = """
       replacePin.onclick = () => issue("replace");
     });
     let serverOffsetMs = {{ server_now_ms }} - Date.now();
-    let minPerSec = {{ 6.0 if demo else (1.0 / 60.0) }};
+    let savedBillingDemo = {{ demo|tojson }};
     let pollInFlight = false;
     let adminPollQueued = false;
     let prevBayOcc = ({{ state.bays|tojson }} || []).map(Boolean);
@@ -2975,6 +3008,7 @@ HTML = """
       document.querySelectorAll(".live-dur").forEach(el => {
         const ms = Number(el.dataset.entryMs || 0);
         if (!ms) return;
+        const minPerSec = el.dataset.billing === "demo" ? 6 : 1 / 60;
         const mins = Math.max(0, (nowMs - ms) / 1000) * minPerSec;
         el.textContent = mins.toFixed(1) + " (" + String(Math.floor(mins/60)).padStart(2,"0") + ":" + String(Math.floor(mins%60)).padStart(2,"0") + ") live";
       });
@@ -3508,7 +3542,7 @@ HTML = """
       lastAdminState = st;
       flashText(document.getElementById("last-event"), st.last_event || "");
       setPill(document.getElementById("risk-pill"), riskCls(st.ai_risk), "AI: " + (st.ai_risk || "-"));
-      document.getElementById("mode-pill").textContent = data.demo ? "DEMO (10s = 1hr)" : "REAL TIME";
+      document.getElementById("mode-pill").textContent = "New entries · " + (data.demo ? "DEMO (10s = 1hr)" : "REAL TIME");
       document.getElementById("serial-pill").textContent = "Serial: " + (useSerial ? "LIVE" : "SIM");
       document.getElementById("warn-hw-sync").classList.toggle("hidden", !(useSerial && !st.hw_synced));
       document.getElementById("warn-hw-mismatch").classList.toggle("hidden", !st.hw_free_mismatch);
@@ -3562,12 +3596,12 @@ HTML = """
       document.getElementById("sessions-count").textContent = "Latest " + rows.length + " rows";
       document.getElementById("sessions-tbody").innerHTML = rows.map(r => {
         const bayTxt = (r.bay_number !== null && r.bay_number !== undefined) ? String(r.bay_number) : "Pending";
-        const dur = r.session_status === "ACTIVE" ? '<span class="live-dur" data-entry-ms="' + Number(r.entry_ms || 0) + '">calculating...</span>' : fmt(r.duration_minutes, 1);
+        const dur = r.session_status === "ACTIVE" ? '<span class="live-dur" data-billing="' + esc(r.billing_mode) + '" data-entry-ms="' + Number(r.entry_ms || 0) + '">calculating...</span>' : fmt(r.duration_minutes, 1);
         const stCls = "badge st-" + String(r.session_status || "").replace(/[^A-Z0-9_]/g, "");
         return "<tr><td>" + esc(r.session_id) + "</td><td><b>" + esc(r.vehicle_id) + "</b>" +
           (["ACTIVE","PAYMENT_PENDING","EXIT_AUTHORIZED"].includes(r.session_status)
             ? ' <button type="button" class="btn btn-secondary" data-pass="' + Number(r.session_id) + '" data-vehicle="' + esc(r.vehicle_id) + '">Driver PIN</button>' : "") +
-          "</td><td>" + esc(bayTxt) + "</td><td>" + esc(r.entry_time) + "</td><td>" + esc(r.billing_time || "-") + "</td><td>" + esc(r.payment_time || "-") + "</td><td>" + esc(r.exit_time || "-") + "</td><td>" + esc(r.cancelled_at || "-") + "</td><td>" + dur + "</td><td>" + fmt(r.parking_fee, 2) + "</td><td>" + esc(r.payment_status) + '</td><td><span class="' + stCls + '">' + esc(r.session_status) + "</span></td></tr>";
+          "</td><td>" + esc(bayTxt) + "</td><td>" + esc(r.entry_time) + "</td><td>" + esc(r.billing_time || "-") + "</td><td>" + esc(r.payment_time || "-") + "</td><td>" + esc(r.exit_time || "-") + "</td><td>" + esc(r.cancelled_at || "-") + "</td><td>" + dur + "<br><small>" + (r.billing_mode === "demo" ? "Demo" : "Real-Time") + "</small></td><td>" + fmt(r.parking_fee, 2) + "</td><td>" + esc(r.payment_status) + '</td><td><span class="' + stCls + '">' + esc(r.session_status) + "</span></td></tr>";
       }).join("");
       renderScores(data.ai_metrics);
       document.getElementById("ai-tbody").innerHTML = (data.ai_rows || []).map(a => {
@@ -3673,7 +3707,11 @@ HTML = """
 
     function applyAdminPayload(data) {
       serverOffsetMs = Number(data.server_now_ms || Date.now()) - Date.now();
-      minPerSec = data.demo ? 6.0 : (1.0 / 60.0);
+      // Preserve an unsaved selection during routine polling.
+      if (savedBillingDemo !== data.demo) {
+        savedBillingDemo = data.demo;
+        document.getElementById("billing-mode").value = data.demo ? "demo" : "real";
+      }
       renderStatus(data);
       updateLiveTimers();
       setPill(document.getElementById("live-pill"), "pill pill-live", "Live");
@@ -6360,6 +6398,7 @@ MY_PARKING_HTML = """
         body.appendChild(makeRow("Vehicle", d.vehicle_id || id));
         body.appendChild(makeRow("Bay", d.bay_number !== null && d.bay_number !== undefined ? String(d.bay_number) : "Pending assignment"));
         body.appendChild(makeRow("Entry", d.entry_time || "-"));
+        body.appendChild(makeRow("Billing mode", d.billing_mode === "demo" ? "Demo (10s = 1 hour)" : "Real-Time"));
         body.appendChild(makeRow("Billing Cutoff", d.billing_time || "Not billed yet"));
         body.appendChild(makeRow("Paid At", d.payment_time || "Not paid yet"));
         body.appendChild(makeRow("Physical Exit", d.exit_time || "Not exited yet"));
@@ -6724,7 +6763,7 @@ def _read_driver_session(grant):
     vehicle_id = grant[0]
     conn = get_conn()
     try:
-        row = conn.execute("""SELECT p.session_id, vehicle_id, bay_number, entry_time, billing_time,
+        row = conn.execute("""SELECT p.session_id, vehicle_id, bay_number, entry_time, billing_time, billing_mode,
             payment_time, exit_time, duration_minutes, parking_fee, payment_status, session_status
             FROM parking_sessions p JOIN driver_passes d USING(session_id)
             WHERE vehicle_id=? AND p.session_id=? AND d.version=? AND d.verifier IS NOT NULL
@@ -7139,7 +7178,7 @@ def build_admin_payload():
         "state": build_admin_state_snapshot(),
         "rows": get_sessions(),
         "ai_rows": [dict(r) for r in get_recent_ai_predictions(8)],
-        "demo": DEMO_TIME_SCALE,
+        "demo": demo_billing_enabled(),
         "use_serial": USE_SERIAL,
         "server_now_ms": int(time.time() * 1000),
     }
@@ -7164,7 +7203,8 @@ def admin_dashboard():
         ai_rows=get_recent_ai_predictions(8),
         ai_summary=evaluation_summary(metrics),
         ai_metrics=metrics,
-        demo=DEMO_TIME_SCALE,
+        demo=demo_billing_enabled(),
+        hourly_rate=RATE_PER_HOUR,
         use_serial=USE_SERIAL,
         server_now_ms=int(time.time() * 1000),
         csrf_token=csrf_token_value(),
@@ -7313,6 +7353,22 @@ def resend_exit_cmd_route():
         return ("Invalid session ID.", 400)
     ok = resend_exit_command(expected_session_id=sid)
     return admin_action_response(ok, "Exit command resend requested; check controller acknowledgement." if ok else "Resend rejected: no matching authorized exit.")
+
+@app.route("/admin/billing-mode", methods=["POST"])
+@admin_required
+def set_billing_mode():
+    mode = request.form.get("billing_mode")
+    if mode not in ("demo", "real"):
+        return admin_action_response(False, "Choose Demo or Real-Time billing.", 400)
+    conn = get_conn()
+    try:
+        with conn:
+            conn.execute("UPDATE billing_settings SET mode=? WHERE id=1", (mode,))
+    finally:
+        conn.close()
+    label = "Demo" if mode == "demo" else "Real-Time"
+    return admin_action_response(True, f"{label} billing saved for new entries. Existing sessions keep their mode.")
+
 
 @app.route("/set_hour", methods=["POST"])
 @admin_required
