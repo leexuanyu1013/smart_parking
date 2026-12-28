@@ -183,14 +183,17 @@ Double-click **launch.cmd** to start the simulation. Waitress opens the laptop
 website automatically. Use **Open laptop website** to reopen it at any time.
 Leave the panel open and the computer awake.
 
-When Cloudflare shows **Ready**, scan the website QR with your phone camera.
+Phase 6B.1 displays the QR as soon as Cloudflare provides its address and
+registers the tunnel. You can scan it while the laptop checks connectivity.
+**Ready** means the laptop verified the website. An unexpected HTTP response
+hides the QR until the expected website responds.
 The laptop generates it locally from this launch's private HTTPS invitation.
 You can also use **Copy phone link**. The website QR grants scanner access.
 Keep it private and use **Hide QR** before sharing your screen. Hiding it
 does not revoke access. Select **Stop server** or close the panel to end both
 services. Restart for a fresh invitation if one is exposed.
 
-If you see **Unverified**, laptop DNS could not resolve the tunnel. Try the
+If you see **Unverified**, the laptop is still checking DNS or HTTPS. Try the
 QR with phone Wi-Fi off and mobile data enabled. The panel keeps checking.
 If the tunnel stops, use the laptop website or restart for a new tunnel.
 The vehicle QR codes, driver PIN and admin password still work as before.
