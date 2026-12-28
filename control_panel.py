@@ -242,6 +242,8 @@ class Panel(QWidget):
         self.disconnected = kind == "disconnected"
         if kind == "ready":
             set_status(self.cloudflare, "Ready", GREEN, "Private HTTPS link verified for this launch.")
+        elif kind == "verifying":
+            set_status(self.cloudflare, "Unverified", GOLD, message)
         elif kind == "unverified":
             set_status(self.cloudflare, "Unverified", GOLD, "Laptop DNS failed. Try scanning on mobile data with Wi-Fi off.")
         elif kind == "checking":
