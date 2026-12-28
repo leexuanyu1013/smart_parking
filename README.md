@@ -170,9 +170,34 @@ Each entry records its own mode, including scans waiting for a bay. Check the se
 
 Back up parking.db before the first startup. The automatic upgrade adds billing_settings and parking_sessions.billing_mode. Older records lack a stored mode, so the upgrade assumes the previous DEMO_TIME_SCALE setting for them. It preserves stored fees. Avoid running an older version against active mixed-mode sessions because it ignores the saved mode.
 
-## Phase 6A Windows launcher
+## Phase 6B Smart Parking Control Panel
 
-Double-click **launch.cmd** from the project folder for a supervised simulation.
+Use the same Windows setup as Phase 6A below. Stop the previous launcher first.
+Install the desktop packages once from the project folder in PowerShell.
+
+```powershell
+.\venv\Scripts\python.exe -m pip install -r .\requirements-panel.txt
+```
+
+Double-click **launch.cmd** to start the simulation. Waitress opens the laptop
+website automatically. Use **Open laptop website** to reopen it at any time.
+Leave the panel open and the computer awake.
+
+When Cloudflare shows **Ready**, scan the website QR with your phone camera.
+The laptop generates it locally from this launch's private HTTPS invitation.
+You can also use **Copy phone link**. The website QR grants scanner access.
+Keep it private and use **Hide QR** before sharing your screen. Hiding it
+does not revoke access. Select **Stop server** or close the panel to end both
+services. Restart for a fresh invitation if one is exposed.
+
+If you see **Unverified**, laptop DNS could not resolve the tunnel. Try the
+QR with phone Wi-Fi off and mobile data enabled. The panel keeps checking.
+If the tunnel stops, use the laptop website or restart for a new tunnel.
+The vehicle QR codes, driver PIN and admin password still work as before.
+
+## Phase 6A console fallback
+
+Run `.\launch.cmd console` from the project folder for a supervised simulation.
 One console manages Waitress and a temporary Cloudflare Quick Tunnel.
 Keep the laptop awake and the console open. Press **Q** in that window to stop
 both processes. The launcher does not install a background service.
@@ -190,7 +215,7 @@ both processes. The launcher does not install a background service.
    variable `CLOUDFLARED_EXE` to its full path, without surrounding quotes.
    Reopen Explorer or sign back in after changing the environment.
    No new Python packages are needed.
-3. Keep `USE_SERIAL = False`. Start **launch.cmd**. The launcher checks the
+3. Keep `USE_SERIAL = False`. Run `.\launch.cmd console`. The launcher checks the
    tunnel origin (default port 5000) and opens the **LAPTOP READY** link on a
    separate 127.0.0.1 port. Both listeners use one parking runtime and database.
    The browser removes the invitation after setting a cookie. Use the laptop
