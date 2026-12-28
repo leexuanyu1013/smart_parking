@@ -93,7 +93,8 @@ def card(parent):
 
 def service(layout, name):
     row = QHBoxLayout()
-    row.addWidget(label(name, "service"))
+    title = label(name, "service")
+    row.addWidget(title)
     row.addStretch()
     status = label("")
     row.addWidget(status)
@@ -102,11 +103,11 @@ def service(layout, name):
     detail.setWordWrap(True)
     detail.setMinimumHeight(42)
     layout.addWidget(detail)
-    return status, detail
+    return status, detail, title
 
 
 def set_status(pair, value, color, detail):
-    status, note = pair
+    status, note, _ = pair
     status.setStyleSheet(f"color:{color};font-weight:700;font-size:12px")
     status.setText("●  " + value.upper())
     note.setText(detail)
@@ -121,6 +122,8 @@ class Panel(QWidget):
         self.resize(808, 570)
         self.stop_event = threading.Event()
         self.events = queue.Queue()
+        self.switches = queue.Queue()
+        self.provider = "ngrok"
         self.local = self.phone = ""
         self.visible_code = True
         self.ended = self.disconnected = False
@@ -141,6 +144,10 @@ class Panel(QWidget):
         titles.addWidget(label("CONTROL PANEL", "tag"))
         header.addLayout(titles)
         header.addStretch()
+        self.switch_btn = button("Use Cloudflare", self.switch_provider)
+        self.switch_btn.setEnabled(False)
+        header.addWidget(self.switch_btn)
+        header.addSpacing(6)
         header.addWidget(label("SIMULATION", "badge"))
         main.addLayout(header)
         columns = QHBoxLayout()
@@ -159,7 +166,8 @@ class Panel(QWidget):
         line.setFixedHeight(1)
         left.addWidget(line)
         left.addStretch()
-        self.cloudflare = service(left, "Cloudflare")
+        self.cloudflare = service(left, "Phone tunnel")
+        self.provider_label = self.cloudflare[2]
         self.copy_btn = button("Copy phone link", self.copy)
         self.copy_btn.setEnabled(False)
         left.addWidget(self.copy_btn)
@@ -200,13 +208,22 @@ class Panel(QWidget):
         def send(kind, message, link):
             self.events.put((kind, message, link))
         try:
-            start(self.stop_event.is_set, send)
+            if start is launcher.start:
+                start(self.stop_event.is_set, send, self.switches)
+            else:
+                start(self.stop_event.is_set, send)
         except (launcher.LaunchError, OSError) as exc:
             send("error", str(exc), "")
         except Exception:
             send("error", "Run launch.cmd console to see startup diagnostics.", "")
         finally:
             send("ended", "", "")
+
+    def switch_provider(self):
+        other = "Cloudflare" if self.provider == "ngrok" else "ngrok"
+        self.switch_btn.setEnabled(False)
+        self.update_phone("checking", "Switching to " + other + "…", "")
+        self.switches.put(other)
 
     def poll(self):
         while True:
@@ -217,6 +234,7 @@ class Panel(QWidget):
             if kind == "ended":
                 self.ended = True
                 self.timer.stop()
+                self.switch_btn.setEnabled(False)
                 if self.stop_event.is_set():
                     self.close()
                     return
@@ -232,6 +250,14 @@ class Panel(QWidget):
                 self.open_btn.setEnabled(True)
                 set_status(self.waitress, "Online", GREEN, "Laptop website ready. Local access works without Cloudflare.")
                 set_status(self.cloudflare, "Connecting", GOLD, "Checking the new HTTPS address…")
+            elif kind == "provider":
+                self.provider = message
+                self.provider_label.setText("ngrok Free" if message == "ngrok" else "Cloudflare")
+                self.switch_btn.setText("Use Cloudflare" if message == "ngrok" else "Use ngrok")
+                self.switch_btn.setEnabled(True)
+                self.hint.setText("Scan with your phone. If ngrok asks, tap Visit Site."
+                                  if message == "ngrok" else "Scan with your phone camera to open the website.")
+                self.update_phone("checking", "Connecting…", "")
             elif not self.disconnected:
                 self.update_phone(kind, message, link)
         if not self.ended and not self.stop_event.is_set():
@@ -293,7 +319,7 @@ class Panel(QWidget):
         self.stop_event.set()
         self.stop_btn.setEnabled(False)
         self.stop_btn.setText("Stopping…")
-        self.footer.setText("Stopping Waitress and Cloudflare…")
+        self.footer.setText("Stopping Waitress and the phone tunnel…")
         self.code.clear()
 
 
