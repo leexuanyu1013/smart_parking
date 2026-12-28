@@ -63,19 +63,19 @@ class BillingTests(IsolatedParking, unittest.TestCase):
         p.init_db()
         p.restore_runtime_state()
         row = self.checkout(600)
-        self.assertEqual((row["duration_minutes"], row["parking_fee"]), (10, 2))
+        self.assertEqual((row["duration_minutes"], row["parking_fee"]), (10, 0))
         self.save("real")
-        self.assertEqual(self.row(row["session_id"])["parking_fee"], 2)
+        self.assertEqual(self.row(row["session_id"])["parking_fee"], 0)
 
     def test_real_one_hour(self):
         self.save("real")
         self.assertTrue(p.record_entry("CAR001", 1))
-        self.assertEqual(self.checkout(3600)["parking_fee"], 2)
+        self.assertEqual(self.checkout(3600)["parking_fee"], 0)
 
     def test_real_started_second_hour(self):
         self.save("real")
         self.assertTrue(p.record_entry("CAR001", 1))
-        self.assertEqual(self.checkout(3601)["parking_fee"], 4)
+        self.assertEqual(self.checkout(3601)["parking_fee"], 0)
 
     def test_pending_scan_keeps_original_mode(self):
         self.save("real")
@@ -131,3 +131,73 @@ class BillingTests(IsolatedParking, unittest.TestCase):
                             json={"vehicle_id": "CAR001", "pin": pin})
         self.assertEqual(reply.status_code, 200)
         self.assertEqual(driver.get("/api/session/CAR001").json["billing_mode"], "real")
+
+    def test_short_stay_includes_seconds_on_both_pages(self):
+        self.save("real")
+        self.assertTrue(p.record_entry("CAR001", 1))
+        sid = p.get_sessions()[0]["session_id"]
+        pin = self.client.post(f"/api/admin/pass/{sid}/reveal", headers=self.headers).json["pin"]
+        driver = p.app.test_client()
+        with driver.session_transaction() as session:
+            session["_csrf_token"] = "test"
+        driver.post("/api/driver/unlock", headers=self.headers,
+                    json={"vehicle_id": "CAR001", "pin": pin})
+        row = self.checkout(40)
+        self.assertAlmostEqual(row["duration_minutes"] * 60, 40)
+        self.assertIn("00:00:40", self.client.get("/admin").text)
+        self.assertEqual(driver.get("/api/session/CAR001").json["duration_display"], "00:00:40")
+
+    def test_exact_elapsed_time_survives_legacy_rounding_and_restart(self):
+        self.save("real")
+        self.assertTrue(p.record_entry("CAR001", 1))
+        row = self.checkout(68)
+        self.assertEqual(p.get_sessions()[0]["duration_display"], "00:01:08")
+        with closing(p.get_conn()) as db, db:
+            db.execute("UPDATE parking_sessions SET duration_minutes=1.1, parking_fee=2, session_status='PAYMENT_PENDING', payment_status='UNPAID' WHERE session_id=?",
+                       (row["session_id"],))
+        p.restore_runtime_state()
+        data = self.client.get("/api/admin/status").json
+        self.assertEqual(data["rows"][0]["duration_display"], "00:01:08")
+        self.assertEqual(data["state"]["pending_exit"]["duration_display"], "00:01:08")
+        self.assertEqual(data["state"]["pending_exit"]["fee"], 2)
+
+    def test_free_through_two_hours_and_clearance_required(self):
+        self.save("real")
+        self.assertTrue(p.record_entry("CAR001", 1))
+        self.mock_send.reset_mock()
+        row = self.checkout(7200)
+        self.assertEqual(row["parking_fee"], 0)
+        self.assertIsNone(row["payment_time"])
+        self.assertEqual(row["session_status"], "EXIT_AUTHORIZED")
+        self.assertIsNone(p.state["pending_exit"])
+        self.assertTrue(p.state["exit_authorized"]["free"])
+        self.assertEqual(p.state["bays"][0], 1)
+        self.assertFalse(p.prepare_exit("CAR001"))
+        self.assertFalse(p.complete_payment())
+        self.assertEqual(sum(c.args == ("C:OUT_OK,CAR001",) for c in self.mock_send.call_args_list), 1)
+        p.init_db()
+        p.restore_runtime_state()
+        self.assertTrue(p.state["exit_authorized"]["free"])
+        self.assertIn("Free parking", self.client.get("/admin").text)
+        self.assertTrue(p.finalize_exit(expected_session_id=row["session_id"]))
+        self.assertEqual(p.state["bays"][0], 0)
+
+    def test_first_charge_after_two_hours(self):
+        self.save("real")
+        self.assertTrue(p.record_entry("CAR001", 1))
+        row = self.checkout(7201)
+        self.assertEqual(row["parking_fee"], 2)
+        self.assertEqual(row["session_status"], "PAYMENT_PENDING")
+        self.assertIsNone(p.state["exit_authorized"])
+        self.assertEqual(p.state["pending_exit"]["duration_display"], "02:00:01")
+        self.assertTrue(p.complete_payment(expected_session_id=row["session_id"]))
+
+    def test_three_hours(self):
+        self.save("real")
+        self.assertTrue(p.record_entry("CAR001", 1))
+        self.assertEqual(self.checkout(10800)["parking_fee"], 2)
+
+    def test_three_hours_plus_one_second(self):
+        self.save("real")
+        self.assertTrue(p.record_entry("CAR001", 1))
+        self.assertEqual(self.checkout(10801)["parking_fee"], 4)
