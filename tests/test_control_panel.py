@@ -112,6 +112,20 @@ class PanelTests(unittest.TestCase):
         self.panel.stop_btn.click()
         self.assertTrue(self.panel.stop_event.is_set())
 
+    def test_stop_clears_links_even_with_queued_ready_event(self):
+        self.send("laptop", LOCAL)
+        self.send("ready", PHONE)
+        self.panel.close()
+        self.send("ready", PHONE)
+        self.assertFalse(self.panel.phone or self.panel.local)
+        self.assertFalse(self.panel.open_btn.isEnabled())
+        self.assertFalse(self.panel.copy_btn.isEnabled())
+        self.assertFalse(self.panel.switch_btn.isEnabled())
+        self.assertIn("STOPPING", self.panel.cloudflare[0].text())
+        self.panel.worker.join(2)
+        self.panel.poll()
+        self.assertTrue(self.panel.ended)
+
     def test_worker_error_disables_controls(self):
         self.send("laptop", LOCAL)
         self.send("ready", PHONE)
