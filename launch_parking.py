@@ -1,0 +1,233 @@
+"""One-window Windows demo. Only the Waitress child gets the invitation."""
+import ctypes
+import http.client
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parent
+LINK = re.compile(r"(?<!\S)https://[a-z0-9-]+\.trycloudflare\.com/?(?=\s|$)", re.I)
+LOCAL = "127.0.0.1"
+
+
+class LaunchError(Exception):
+    pass
+
+
+class WindowsJob:
+    """Windows closes this non-inherited handle even when the console is closed."""
+
+    def __init__(self):
+        from ctypes import wintypes as w
+
+        class Limits(ctypes.Structure):
+            _fields_ = [
+                ("process_time", ctypes.c_longlong), ("job_time", ctypes.c_longlong),
+                ("flags", w.DWORD), ("minimum", ctypes.c_size_t), ("maximum", ctypes.c_size_t),
+                ("active", w.DWORD), ("affinity", ctypes.c_size_t),
+                ("priority", w.DWORD), ("scheduling", w.DWORD),
+            ]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("basic", Limits), ("io", ctypes.c_uint64 * 6),
+                        ("memory", ctypes.c_size_t * 4)]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        def api(name, result, *args):
+            fn = getattr(kernel, name)
+            fn.argtypes, fn.restype = args, result
+            return fn
+
+        self.assign = api("AssignProcessToJobObject", w.BOOL, w.HANDLE, w.HANDLE)
+        self.open_process = api("OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
+        self.release = api("CloseHandle", w.BOOL, w.HANDLE)
+        create = api("CreateJobObjectW", w.HANDLE, ctypes.c_void_p, w.LPCWSTR)
+        configure = api("SetInformationJobObject", w.BOOL, w.HANDLE, w.INT, ctypes.c_void_p, w.DWORD)
+        self.handle = create(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        limits = Extended()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not configure(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            error = ctypes.WinError(ctypes.get_last_error())
+            self.close()
+            raise error
+
+    def add(self, process):
+        handle = self.open_process(0x0101, False, process.pid)  # SET_QUOTA | TERMINATE
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not self.assign(self.handle, handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            self.release(handle)
+
+    def close(self):
+        self.release(self.handle)
+
+
+def check_port(raw):
+    if not re.fullmatch(r"[0-9]{1,5}", raw) or not 1 <= int(raw) <= 65535:
+        raise LaunchError("PORT must be between 1 and 65535.")
+    port = int(raw)
+    with socket.socket() as sock:
+        try:
+            sock.bind((LOCAL, port))
+        except OSError as exc:
+            raise LaunchError(f"Port {port} unavailable. Stop the previous server first.") from exc
+    return port
+
+
+def server_command():
+    if (ROOT / "start.ps1").is_file():
+        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        # Wait for job assignment before PowerShell can start its Python child.
+        script = ("if ([Console]::ReadLine() -ne 'run') { exit 1 }; "
+                  "& .\\start.ps1 -Tunnel; exit $LASTEXITCODE")
+        return [str(shell), "-NoProfile", "-NonInteractive", "-Command", script]
+    if not all(os.environ.get(k, "").strip() for k in ("ADMIN_PASSWORD", "FLASK_SECRET_KEY")):
+        raise LaunchError("Missing start.ps1. Set ADMIN_PASSWORD and FLASK_SECRET_KEY locally.")
+    return [sys.executable, "-u", "serve_waitress.py"]
+
+
+def ready(port, key):
+    conn = http.client.HTTPConnection(LOCAL, port, timeout=1)
+    try:
+        conn.request("GET", "/api/status")
+        if conn.getresponse().status != 403:
+            return False
+        conn.close()
+        conn.request("GET", "/api/status", headers={"Cookie": "__Host-parking-demo=" + key})
+        response = conn.getresponse()
+        if response.status != 200:
+            return False
+        data = json.loads(response.read(8192))
+        return isinstance(data, dict) and isinstance(data.get("bays"), list) and len(data["bays"]) == 4
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+def read_tunnel(stream, events):
+    # Drain stderr continuously, without storing raw diagnostic logs or URLs on disk.
+    announced = connected = False
+    for line in stream:
+        match = LINK.search(line)
+        if match and not announced:
+            events.put(match.group().rstrip("/"))
+            announced = True
+        if "registered tunnel connection" in line.lower() and not connected:
+            events.put("connected")
+            connected = True
+
+
+def check_children(children):
+    for name, child in children.items():
+        code = child.poll()
+        if code is not None:
+            raise LaunchError(f"{name} exited (code {code}). Check startup settings and network.")
+
+
+def tunnel_url(events, children, timeout=90):
+    deadline = time.monotonic() + timeout
+    link, connected = None, False
+    while time.monotonic() < deadline:
+        check_children(children)
+        try:
+            event = events.get(timeout=0.25)
+        except queue.Empty:
+            continue
+        if event == "connected":
+            connected = True
+        else:
+            link = event
+        if link and connected:
+            return link
+    raise LaunchError("Cloudflare did not register. Check Internet, cloudflared version and config.yaml.")
+
+
+def run(job, server, tunnel, port, open_browser, stop):
+    key = secrets.token_urlsafe(32)
+    children = {}
+    try:
+        env = dict(os.environ, PARKING_LAUNCH_INVITE=key, HOST=LOCAL, PORT=str(port),
+                   TRUST_PROXY="1", COOKIE_SECURE="1", USE_HTTPS="0", PYTHONUNBUFFERED="1")
+        print("[1/2] Starting Waitress in simulation mode...")
+        app = children["Parking server"] = subprocess.Popen(
+            server, cwd=ROOT, stdin=subprocess.PIPE, env=env)
+        job.add(app)
+        if "-Command" in server:
+            app.stdin.write(b"run\r\n")
+        app.stdin.close()
+        deadline = time.monotonic() + 60
+        while not ready(port, key):
+            check_children(children)
+            if time.monotonic() >= deadline:
+                raise LaunchError("Waitress did not pass the private access check. Tunnel was not started.")
+            time.sleep(0.25)
+
+        print("[2/2] Connecting Cloudflare Quick Tunnel...")
+        public_env = {k: v for k, v in os.environ.items() if k.upper() not in
+                      {"ADMIN_PASSWORD", "FLASK_SECRET_KEY", "BLYNK_TOKEN", "PARKING_LAUNCH_INVITE"}}
+        proxy = children["Cloudflare"] = subprocess.Popen(
+            [*tunnel, "tunnel", "--no-autoupdate", "--url", f"http://{LOCAL}:{port}"],
+            cwd=ROOT, env=public_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        job.add(proxy)
+        events = queue.Queue()
+        threading.Thread(target=read_tunnel, args=(proxy.stdout, events), daemon=True).start()
+        invite = tunnel_url(events, children) + "/?invite=" + key
+        print("\nPRIVATE DEMO LINK - open once per browser. Keep it out of screenshots.")
+        print(invite)
+        print("\nAfter opening, use /admin or /scan on the same site.")
+        print("Keep this window open. Press Q here to stop both services.")
+        try:
+            open_browser(invite)
+        except OSError:
+            print("Browser did not open. Copy the full link above.")
+        while not stop():
+            check_children(children)
+            time.sleep(0.25)
+    finally:
+        job.close()
+        for child in reversed(list(children.values())):
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+            if child.stdout:
+                child.stdout.close()
+
+
+def main():
+    if os.name != "nt":
+        raise LaunchError("Use launch.cmd on Windows.")
+    import msvcrt
+    path = os.environ.get("CLOUDFLARED_EXE") or shutil.which("cloudflared.exe")
+    if not path or not Path(path).is_file():
+        raise LaunchError("Install cloudflared.exe on PATH or set CLOUDFLARED_EXE to its full path.")
+    port = check_port(os.getenv("PORT", "5000"))
+    server = server_command()
+    run(WindowsJob(), server, [str(Path(path).resolve())], port, os.startfile,
+        lambda: msvcrt.kbhit() and msvcrt.getwch().lower() == "q")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except (LaunchError, OSError, subprocess.SubprocessError) as exc:
+        print("[ERROR]", exc)
+        sys.exit(1)
