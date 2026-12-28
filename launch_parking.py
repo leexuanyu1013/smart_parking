@@ -1,6 +1,7 @@
 """One-window Windows demo. Only the Waitress child gets the invitation."""
 import ctypes
 import http.client
+import hmac
 import json
 import os
 from pathlib import Path
@@ -162,7 +163,7 @@ NGROK = re.compile(r"https://[a-z0-9-]+\.ngrok-free\.(?:app|dev)/?", re.I)
 
 
 def ngrok_url(name, origin):
-    """Only accept this child agent's randomly named, loopback-backed endpoint."""
+    """Discover candidates by unique name. The HTTPS check verifies the actual server."""
     conn = http.client.HTTPConnection(LOCAL, 4040, timeout=1)
     try:
         conn.request("GET", "/api/endpoints")
@@ -170,17 +171,24 @@ def ngrok_url(name, origin):
         if response.status != 200:
             return None
         for item in json.loads(response.read(65536))["endpoints"]:
-            url = item["url"]
-            if (item["name"] == name and item["upstream"]["url"].rstrip("/") == origin
-                    and NGROK.fullmatch(url)):
-                return url.rstrip("/")
+            if not isinstance(item, dict) or item.get("name") != name:
+                continue
+            url = item.get("url")
+            if not isinstance(url, str) or not NGROK.fullmatch(url):
+                continue
+            upstream = item.get("upstream")
+            if isinstance(upstream, dict):
+                upstream = upstream.get("url")
+            if upstream and (not isinstance(upstream, str) or upstream.rstrip("/") != origin):
+                continue
+            return url.rstrip("/")
     except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
         return None
     finally:
         conn.close()
 
 
-def check_ngrok(name, origin, done, send):
+def check_ngrok(name, origin, done, send, launch_id):
     url = None
     while not done.is_set():
         url = ngrok_url(name, origin)
@@ -189,13 +197,21 @@ def check_ngrok(name, origin, done, send):
         if done.wait(0.5):
             return
     while not done.is_set():
-        status = phone_status(url)
+        status = phone_status(url, launch_id)
         if status == "ready":
             send("ready", "Verified", url)
         else:
             send("checking", status, "")
         if done.wait(30 if status == "ready" else 3):
             return
+
+
+def drain_ngrok(stream, codes):
+    """Keep only a public error code. Never display agent logs or credentials."""
+    for line in stream:
+        match = re.search(r"\bERR_NGROK_[0-9]{1,10}\b", line)
+        if match and not codes:
+            codes.append(match.group())
 
 
 def supervise_phone(job, app, tunnel, ngrok, port, key, stop, notify, switches, hidden):
@@ -207,7 +223,11 @@ def supervise_phone(job, app, tunnel, ngrok, port, key, stop, notify, switches, 
     provider = "ngrok" if ngrok else "Cloudflare"
     reason = "" if ngrok else "ngrok not found. "
     while True:
+        codes = []
+        reader = None
+        detail = "No matching endpoint on port 4040"
         notify("provider", provider, "")
+        notify("fallback", reason.strip(), "")
         notify("checking", reason + "Connecting…", "")
         if stop():
             return
@@ -229,12 +249,17 @@ def supervise_phone(job, app, tunnel, ngrok, port, key, stop, notify, switches, 
                     raise LaunchError("Cloudflare not found.")
                 cmd = [*tunnel, "tunnel", "--no-autoupdate", "--url", origin]
             proxy = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.PIPE if provider == "Cloudflare" else subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                                      errors="replace", **hidden)
             job.add(proxy)
             if provider == "ngrok":
-                threading.Thread(target=check_ngrok, args=(name, origin, done, send), daemon=True).start()
+                if proxy.stdout:
+                    reader = threading.Thread(target=drain_ngrok, args=(proxy.stdout, codes), daemon=True)
+                    reader.start()
+                launch_id = hmac.digest(key.encode(), b"parking-origin-v1", "sha256").hex()
+                threading.Thread(target=check_ngrok, args=(name, origin, done, send, launch_id),
+                                 daemon=True).start()
             else:
                 events = queue.Queue()
                 threading.Thread(target=read_tunnel, args=(proxy.stdout, events), daemon=True).start()
@@ -248,15 +273,20 @@ def supervise_phone(job, app, tunnel, ngrok, port, key, stop, notify, switches, 
                     requested = switches.get_nowait()
                     break
                 if proxy.poll() is not None:
-                    failure = provider + " stopped."
+                    if reader:
+                        reader.join(timeout=0.3)
+                    code = codes[0] if codes else f"exit {proxy.returncode}"
+                    failure = f"{provider} stopped ({code})."
                     break
                 if provider == "ngrok" and time.monotonic() - last_good > 45:
-                    failure = "ngrok verification timed out."
+                    failure = f"ngrok timed out. {detail}."
                     break
                 try:
                     kind, msg, link = updates.get(timeout=0.2)
                 except queue.Empty:
                     continue
+                if provider == "ngrok" and kind == "checking":
+                    detail = msg
                 if provider == "ngrok" and kind == "ready":
                     last_good = time.monotonic()
                     link += "/?invite=" + key
@@ -264,7 +294,9 @@ def supervise_phone(job, app, tunnel, ngrok, port, key, stop, notify, switches, 
             else:
                 return
         except (OSError, LaunchError) as exc:
-            failure = str(exc) if isinstance(exc, LaunchError) else provider + " could not start."
+            stage = "process setup" if proxy is not None else "startup"
+            code = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
+            failure = str(exc) if isinstance(exc, LaunchError) else f"{provider} {stage} failed ({code})."
         finally:
             done.set()
             if proxy is not None:
@@ -290,7 +322,7 @@ def supervise_phone(job, app, tunnel, ngrok, port, key, stop, notify, switches, 
                 return
 
 
-def phone_status(url):
+def phone_status(url, launch_id=None):
     """Probe the guarded route without sending either private invitation."""
     if not (LINK.fullmatch(url) or NGROK.fullmatch(url)):
         return "Invalid tunnel hostname"
@@ -302,6 +334,8 @@ def phone_status(url):
         conn.request("GET", "/api/status", headers=headers)
         response = conn.getresponse()
         if response.status == 403 and b"full private link" in response.read(512):
+            if NGROK.fullmatch(url) and (not launch_id or response.getheader("X-Parking-Launch") != launch_id):
+                return "Parking server identity mismatch"
             return "ready"
         return f"Unexpected HTTP response ({response.status})"
     except socket.gaierror:
@@ -423,7 +457,9 @@ def run(job, server, tunnel, port, open_browser, stop, notify=None, switches=Non
             print("Browser did not open. Copy the full laptop link above.")
         if switches is not None and notify:
             path = os.getenv("NGROK_EXE") or shutil.which("ngrok.exe")
-            ngrok = [str(Path(path).resolve())] if path and Path(path).is_file() else None
+            if not path and os.getenv("LOCALAPPDATA"):
+                path = Path(os.environ["LOCALAPPDATA"]) / "Microsoft/WindowsApps/ngrok.exe"
+            ngrok = [os.path.abspath(path)] if path and Path(path).is_file() else None
             supervise_phone(job, app, tunnel, ngrok, port, key, stop, notify, switches, hidden)
             check_children({"Parking server": app})
             return
