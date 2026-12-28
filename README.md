@@ -170,6 +170,36 @@ Each entry records its own mode, including scans waiting for a bay. Check the se
 
 Back up parking.db before the first startup. The automatic upgrade adds billing_settings and parking_sessions.billing_mode. Older records lack a stored mode, so the upgrade assumes the previous DEMO_TIME_SCALE setting for them. It preserves stored fees. Avoid running an older version against active mixed-mode sessions because it ignores the saved mode.
 
+## Phase 6C • ngrok Free and Cloudflare backup
+
+The simulation panel starts Waitress locally, then tries ngrok. Keep your existing
+Phase 6B setup and cloudflared installation. No paid domain is required.
+
+1. Install the current [Windows ngrok agent](https://ngrok.com/download/windows)
+   and open a new PowerShell window. Run `ngrok version`.
+2. Follow the **Your Authtoken** instructions in your ngrok dashboard once on
+   this laptop. Use `ngrok config add-authtoken YOUR_TOKEN` with your own token
+   in a private terminal. The agent saves it in your user configuration.
+   Keep the token out of Git, chat, screenshots and the project folder.
+3. Run `ngrok config check`. Leave the agent API on its default loopback port
+   4040. Close any standalone ngrok agent before starting the panel. The panel
+   finds ngrok.exe on PATH or through the NGROK_EXE environment variable.
+4. Double-click **launch.cmd**. Check the provider name before scanning the
+   private QR. On ngrok Free, tap **Visit Site** if prompted. The assigned
+   HTTPS hostname stays the same between launches. Scan the new invitation
+   each launch. Your admin password and driver PIN still apply.
+5. **Use Cloudflare** or **Use ngrok** changes the phone tunnel while keeping
+   Waitress running. Scan the replacement QR after switching. A switch keeps
+   the current launch's invitation secret. Stop and relaunch to rotate it.
+   **Stop server** closes the active tunnel and local server.
+
+The panel checks the agent endpoint name and local destination, then verifies
+the guarded website without sending the invitation. It falls back to Cloudflare
+if ngrok is missing, exits, or goes 45 seconds without verification. If both
+are unavailable the laptop website remains usable. Check the free plan's
+request and traffic limits if problems persist. Startup speed depends on the
+network. Console mode still uses Cloudflare only.
+
 ## Phase 6B Smart Parking Control Panel
 
 Use the same Windows setup as Phase 6A below. Stop the previous launcher first.
@@ -183,7 +213,7 @@ Double-click **launch.cmd** to start the simulation. Waitress opens the laptop
 website automatically. Use **Open laptop website** to reopen it at any time.
 Leave the panel open and the computer awake.
 
-Phase 6B.1 displays the QR as soon as Cloudflare provides its address and
+For Cloudflare, Phase 6B.1 displays the QR as soon as Cloudflare provides its address and
 registers the tunnel. You can scan it while the laptop checks connectivity.
 **Ready** means the laptop verified the website. An unexpected HTTP response
 hides the QR until the expected website responds.
