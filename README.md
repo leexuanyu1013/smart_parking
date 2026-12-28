@@ -113,7 +113,7 @@ $env:BLYNK_TOKEN = "<set-your-blynk-device-token>"
 
 ### Session and API validation (Phases 3D.4 and 3E)
 
-The scanner remains a supervised ANPR demonstration with no extra login or PIN. Keep it on a trusted, isolated demo network. Anyone who can reach the scanner can initiate entry or checkout. Do not publish it through a public tunnel or connect physical gates until scanner authorization has been addressed.
+The scanner remains a supervised ANPR demonstration with no extra login or PIN. Keep it on a trusted, isolated demo network. Anyone who can reach the scanner can initiate entry or checkout. Keep the unguarded scanner off public tunnels. Phase 6A gates the whole simulation with a temporary invitation. Every invited browser can use the scanner. Do not connect physical gates to this demo.
 
 - Dashboard polling no longer refreshes permanent cookies. Reloading My Parking checks the live ticket before resuming a pass. Existing admin and driver time limits apply.
 - Simulated vehicles use CAR001 through CAR004. Session IDs must be positive SQLite integers. Small form and JSON submissions are capped at 64 KiB. The camera decodes QR codes locally.
@@ -169,6 +169,58 @@ Free checkouts skip payment and authorize exit. The bay stays occupied until exi
 Each entry records its own mode, including scans waiting for a bay. Check the session duration column or the driver ticket to see which mode applies. Switching modes leaves existing fees, the AI forecast clock and simulated payment behavior unchanged.
 
 Back up parking.db before the first startup. The automatic upgrade adds billing_settings and parking_sessions.billing_mode. Older records lack a stored mode, so the upgrade assumes the previous DEMO_TIME_SCALE setting for them. It preserves stored fees. Avoid running an older version against active mixed-mode sessions because it ignores the saved mode.
+
+## Phase 6A Windows launcher
+
+Double-click **launch.cmd** from the project folder for a supervised simulation.
+One console manages Waitress and a temporary Cloudflare Quick Tunnel.
+Keep the laptop awake and the console open. Press **Q** in that window to stop
+both processes. The launcher does not install a background service.
+
+### First run
+
+1. Stop any existing parking server and tunnel. Keep the existing local
+   `start.ps1` and `venv` in the project folder. Check that the script points to
+   this project and runs `serve_waitress.py` when called with `-Tunnel`.
+   On a fresh clone without that script, set `ADMIN_PASSWORD` and
+   `FLASK_SECRET_KEY` in the launching environment. Blynk is optional.
+2. Run `cloudflared.exe --version` in PowerShell. If needed, use the
+   [Cloudflare Quick Tunnel instructions](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/).
+   Make the executable available on PATH or set the Windows user environment
+   variable `CLOUDFLARED_EXE` to its full path, without surrounding quotes.
+   Reopen Explorer or sign back in after changing the environment.
+   No new Python packages are needed.
+3. Keep `USE_SERIAL = False`. Start **launch.cmd**. The launcher checks the port
+   (default 5000), starts Waitress on loopback, and checks access protection
+   before starting cloudflared. After registration it opens the HTTPS link.
+   Initial DNS propagation can take a moment. Refresh if needed.
+4. Open the **full private link** printed in the console once in each phone
+   browser. It includes a temporary invitation. The address bar then removes
+   the invitation. Use the same browser and hostname for `/scan`, `/my-parking`
+   and `/admin`. The existing admin login and driver PIN still apply.
+   The local HTTP address printed by start.ps1 is for the tunnel origin only.
+5. Press **Q** when finished. If either service exits the launcher stops the
+   other. Reopen launch.cmd for a new address and invitation.
+
+The full link grants scanner access. Share it only with trusted demo operators.
+Keep it out of screenshots, reports and public messages. The link works for the
+duration of this launch. Stop the launcher immediately if it leaks.
+This is temporary demo access, not production authentication. The launcher
+refuses serial hardware mode. For local-only use, run `.\start.ps1` as before.
+
+### Troubleshooting
+
+- Port unavailable means another process may be listening. Stop the old server
+  first. The launcher never terminates an unrelated server.
+- A PowerShell policy error means the local script could not run. Follow the
+  machine's script policy. The launcher does not override it.
+- If registration times out, check Internet access and whether an existing
+  cloudflared config conflicts with Quick Tunnels. Leave managed tunnel
+  settings intact.
+- A 403 on the bare address is expected before opening the invitation.
+  Reopen the full invitation in that same browser.
+- Run `.\venv\Scripts\python.exe -m unittest discover -s tests -p test_launcher.py -v`
+  for isolated checks. The Windows-only smoke test uses a temporary script.
 
 ## Run the application
 
