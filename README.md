@@ -345,6 +345,18 @@ Both views use a fixed 0–4 bay scale. Chart MAE covers the displayed pairs,
 while the admin cards use the Phase 5C window of up to 100 resolved rows.
 Startup adds a SQLite index for matched rows without altering saved results.
 
+## Phase 5F validation
+
+See [the validation report](PHASE5F.md) for model comparisons, overnight
+limitations, a reproducible simulation and read-only dashboard checks.
+Run the full benchmark with the trusted project bundles or select the second
+command to check only the local simulation scores.
+
+```powershell
+.\venv\Scripts\python.exe .\validate_phase5f.py
+.\venv\Scripts\python.exe .\validate_phase5f.py --db .\parking.db --source simulation
+```
+
 ## Validation commands
 
 Compile the main Python scripts without starting the server or connecting to hardware:
