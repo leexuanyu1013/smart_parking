@@ -124,6 +124,7 @@ class Panel(QWidget):
         self.events = queue.Queue()
         self.switches = queue.Queue()
         self.provider = "ngrok"
+        self.fallback = ""
         self.local = self.phone = ""
         self.visible_code = True
         self.ended = self.disconnected = False
@@ -250,6 +251,8 @@ class Panel(QWidget):
                 self.open_btn.setEnabled(True)
                 set_status(self.waitress, "Online", GREEN, "Laptop website ready. Local access works without Cloudflare.")
                 set_status(self.cloudflare, "Connecting", GOLD, "Checking the new HTTPS address…")
+            elif kind == "fallback":
+                self.fallback = message
             elif kind == "provider":
                 self.provider = message
                 self.provider_label.setText("ngrok Free" if message == "ngrok" else "Cloudflare")
@@ -262,7 +265,8 @@ class Panel(QWidget):
                 self.update_phone(kind, message, link)
         if not self.ended and not self.stop_event.is_set():
             seconds = int(time.monotonic() - self.started)
-            self.footer.setText(f"{seconds//3600:02}:{seconds//60%60:02}:{seconds%60:02}   •   Keep this window open. Hide the QR before sharing your screen.")
+            note = self.fallback or "Keep this window open."
+            self.footer.setText(f"{seconds//3600:02}:{seconds//60%60:02}:{seconds%60:02}   •   {note} Hide the QR before sharing your screen.")
 
     def update_phone(self, kind, message, link):
         self.disconnected = kind == "disconnected"
