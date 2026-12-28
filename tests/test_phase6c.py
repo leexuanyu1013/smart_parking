@@ -38,7 +38,8 @@ class TunnelTests(unittest.TestCase):
             conn = client.return_value
             conn.getresponse.return_value.status = 403
             conn.getresponse.return_value.read.return_value = b"full private link"
-            self.assertEqual(lp.phone_status(URL), "ready")
+            conn.getresponse.return_value.getheader.return_value = "correct"
+            self.assertEqual(lp.phone_status(URL, "correct"), "ready")
             self.assertEqual(conn.request.call_args.args, ("GET", "/api/status"))
             self.assertIn("ngrok-skip-browser-warning", conn.request.call_args.kwargs["headers"])
 
@@ -116,3 +117,31 @@ class TunnelTests(unittest.TestCase):
                                lambda k, m, u: states.append(m), queue.Queue(), {})
         self.assertIn("Cloudflare", states)
         self.assertTrue(any("timed out" in msg for msg in states))
+
+    def test_missing_upstream_url_still_discovers_candidate(self):
+        for shape in (None, {}, "", {"url": None}, ORIGIN):
+            self.assertEqual(self.discover(upstream=shape), URL)
+
+    def test_verify_actual_waitress_origin_without_invite(self):
+        from flask import Flask
+        from serve_waitress import configure_demo_access
+        app = Flask(__name__)
+        configure_demo_access(app, "secret-test")
+        res = app.test_client().get("/api/status")
+        self.assertEqual(res.status_code, 403)
+        marker = lp.hmac.digest(b"secret-test", b"parking-origin-v1", "sha256").hex()
+        self.assertEqual(res.headers["X-Parking-Launch"], marker)
+        with patch.object(lp.http.client, "HTTPSConnection") as client:
+            response = client.return_value.getresponse.return_value
+            response.status = 403
+            response.read.return_value = res.data
+            response.getheader.side_effect = res.headers.get
+            self.assertEqual(lp.phone_status(URL, marker), "ready")
+            self.assertNotEqual(lp.phone_status(URL, "different"), "ready")
+            self.assertNotEqual(lp.phone_status(URL), "ready")
+        self.assertEqual(app.test_client().get("/?invite=" + marker).status_code, 403)
+
+    def test_diagnostics_discard_private_logs(self):
+        codes = []
+        lp.drain_ngrok(["token private", "ERR_NGROK_108 private-url"], codes)
+        self.assertEqual(codes, ["ERR_NGROK_108"])
