@@ -44,6 +44,16 @@ class PanelTests(unittest.TestCase):
         self.panel.events.put((kind, "Test", link))
         self.panel.poll()
 
+    def test_early_qr_stays_hidden_by_choice(self):
+        self.send("verifying", PHONE)
+        self.assertIn("UNVERIFIED", self.panel.cloudflare[0].text())
+        self.assertFalse(self.panel.code.pixmap().isNull())
+        self.assertTrue(self.panel.copy_btn.isEnabled())
+        self.panel.toggle_btn.click()
+        self.send("verifying", PHONE)
+        self.send("ready", PHONE)
+        self.assertTrue(self.panel.code.pixmap().isNull())
+
     def test_disabled_until_ready(self):
         self.assertFalse(self.panel.open_btn.isEnabled())
         self.assertFalse(self.panel.copy_btn.isEnabled())
@@ -111,7 +121,7 @@ class PanelTests(unittest.TestCase):
 
 
 class PhoneMonitorTests(unittest.TestCase):
-    def test_monitor_clears_and_recovers(self):
+    def test_dns_retry_keeps_qr_and_recovers(self):
         import launch_parking as launcher
         from unittest.mock import Mock
         done = Mock()
@@ -123,4 +133,19 @@ class PhoneMonitorTests(unittest.TestCase):
         log = []
         with patch.object(launcher, "phone_status", side_effect=["ready", "DNS lookup failed", "ready"]):
             launcher.monitor_phone(events, {}, "a"*43, done, lambda k, msg, url: log.append((k, url)))
-        self.assertEqual(log, [("ready", PHONE), ("checking", ""), ("ready", PHONE)])
+        self.assertEqual(log, [("verifying", PHONE), ("ready", PHONE),
+                               ("verifying", PHONE), ("ready", PHONE)])
+
+    def test_qr_published_before_first_probe(self):
+        import launch_parking as launcher
+        from unittest.mock import Mock
+        done = Mock()
+        done.is_set.return_value = False
+        done.wait.return_value = True
+        log = []
+        def probe(url):
+            self.assertEqual(log, [("verifying", PHONE)])
+            return "Unexpected HTTP response (200)"
+        with patch.object(launcher, "tunnel_url", return_value=PHONE.split("/?")[0]), patch.object(launcher, "phone_status", probe):
+            launcher.monitor_phone(None, {}, "a"*43, done, lambda k, msg, url: log.append((k, url)))
+        self.assertEqual(log[-1], ("checking", ""))
