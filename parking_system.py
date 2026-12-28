@@ -512,6 +512,25 @@ def init_db():
     finally:
         conn.close()
 
+def duration_label(seconds):
+    hours, rest = divmod(seconds, 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def billed_label(row):
+    """Recover exact real seconds even for older rows with rounded minutes."""
+    if row["duration_minutes"] is None:
+        return None
+    if row["billing_mode"] == "real":
+        try:
+            delta = datetime.fromisoformat(row["billing_time"]) - datetime.fromisoformat(row["entry_time"])
+            return duration_label(max(0, int(delta.total_seconds())))
+        except (ValueError, TypeError):
+            pass
+    return duration_label(max(0, round(row["duration_minutes"] * 60)))
+
+
 def restore_runtime_state():
     """Rebuilds in-memory parking state from unfinished SQLite sessions after restart."""
     conn = get_conn()
@@ -568,6 +587,7 @@ def restore_runtime_state():
                     "vehicle_id": r["vehicle_id"],
                     "bay": bay,
                     "duration_str": f"{hrs:02d}:{mins:02d}",
+                    "duration_display": billed_label(r),
                     "fee": float(r["parking_fee"] or 0.0),
                 }
             else:
@@ -576,6 +596,8 @@ def restore_runtime_state():
         elif status == "EXIT_AUTHORIZED":
             if exit_authorized is None:
                 exit_authorized = {
+                    "duration_display": billed_label(r),
+                    "free": r["parking_fee"] == 0 and r["payment_status"] == "PAID",
                     "session_id": r["session_id"],
                     "vehicle_id": r["vehicle_id"],
                     "bay": bay,
@@ -637,6 +659,7 @@ def get_sessions():
             item["entry_ms"] = int(entry_dt.timestamp() * 1000)
         except (TypeError, ValueError):
             item["entry_ms"] = 0
+        item["duration_display"] = billed_label(item)
         enriched.append(item)
     return enriched
 
@@ -991,7 +1014,8 @@ def _perform_sync_once(extra_updates=None, log_pred=False):
         if pe:
             v8_txt, v9_txt, v10_txt = pe["vehicle_id"], pe["duration_str"], f"RM {pe['fee']:.2f}"
         elif ea:
-            v8_txt, v9_txt, v10_txt = f"{ea['vehicle_id']} PAID - Exit Open", "PAID", "Exit Open"
+            label = "FREE" if ea.get("free") else "PAID"
+            v8_txt, v9_txt, v10_txt = f"{ea['vehicle_id']} {label} - Exit Open", label, "Exit Open"
         else:
             v8_txt, v9_txt, v10_txt = "No vehicle", "00:00", "RM 0.00"
 
@@ -1409,6 +1433,21 @@ def cancel_pending_entry(source="Flask Manual Cancel", expected_session_id=None)
         sync_all_to_blynk()
     return cancelled
 
+def _authorize_gate(sid, vid, bay, free=False):
+    """Called under lock after checkout authorization has committed."""
+    state["exit_authorized"] = {
+        "session_id": sid, "free": free,
+        "vehicle_id": vid,
+        "bay": bay,
+        "ir2_cleared": False,
+        "gate_cmd_accepted": not USE_SERIAL,
+        "ack_status": "SIM" if not USE_SERIAL else "WAITING_ACK",
+        "missing_bay_warned": False,
+    }
+    if not USE_SERIAL:
+        state["gate_out"] = 1
+
+
 def prepare_exit(vehicle_id: str) -> bool:
     if not vehicle_id:
         with lock:
@@ -1462,10 +1501,13 @@ def prepare_exit(vehicle_id: str) -> bool:
                 started_hours = max(1, math.ceil(duration_mins / 60.0))
             else:
                 # Entry and cutoff timestamps are stored to the second.
-                seconds = int(elapsed_sec)
-                duration_mins = round(seconds / 60.0, 1)
-                started_hours = math.ceil(seconds / 3600)
+                seconds = max(0, int((billing_dt - entry_dt).total_seconds()))
+                duration_mins = seconds / 60.0
+                started_hours = math.ceil(max(0, seconds - 7200) / 3600)
             fee = started_hours * RATE_PER_HOUR
+            # Settle zero balances atomically. PAID is the existing exit interlock.
+            # No money was collected, so leave payment_time empty.
+            free = row["billing_mode"] == "real" and started_hours == 0
             hrs = int(duration_mins // 60)
             mins = int(duration_mins % 60)
             duration_str = f"{hrs:02d}:{mins:02d}"
@@ -1474,11 +1516,12 @@ def prepare_exit(vehicle_id: str) -> bool:
             cur = conn.execute(
                 """UPDATE parking_sessions
                    SET billing_time=?, duration_minutes=?, parking_fee=?,
-                       payment_status='UNPAID', session_status='PAYMENT_PENDING'
+                       payment_status=?, session_status=?
                    WHERE session_id=?
                      AND session_status='ACTIVE'
                      AND bay_number IS NOT NULL""",
-                (billing_str, duration_mins, fee, row["session_id"]),
+                (billing_str, duration_mins, fee, "PAID" if free else "UNPAID",
+                 "EXIT_AUTHORIZED" if free else "PAYMENT_PENDING", row["session_id"]),
             )
             if cur.rowcount != 1:
                 conn.rollback()
@@ -1498,21 +1541,30 @@ def prepare_exit(vehicle_id: str) -> bool:
             conn.close()
 
         with lock:
-            state["pending_exit"] = {
-                "session_id": row["session_id"],
-                "vehicle_id": vehicle_id,
-                "bay": row["bay_number"],
-                "duration_str": duration_str,
-                "fee": fee,
-            }
-            state["last_event"] = (
-                f"{vehicle_id} -> PAYMENT_PENDING. Fee: RM {fee:.2f}. "
-                "Driver Portal Pay Now is primary; Blynk V11 remains the admin backup."
-            )
+            if free:
+                _authorize_gate(row["session_id"], vehicle_id, row["bay_number"], free=True)
+                state["exit_authorized"]["duration_display"] = duration_label(seconds)
+                state["last_event"] = f"{vehicle_id} parked for {duration_label(seconds)}. Free exit authorized. Waiting for clearance."
+            else:
+                state["pending_exit"] = {
+                    "session_id": row["session_id"],
+                    "vehicle_id": vehicle_id,
+                    "bay": row["bay_number"],
+                    "duration_str": duration_str,  # Keep the LCD and Blynk HH:MM format.
+                    "duration_display": duration_label(round(duration_mins * 60)),
+                    "fee": fee,
+                }
+                state["last_event"] = (
+                    f"{vehicle_id} -> PAYMENT_PENDING. Fee: RM {fee:.2f}. "
+                    "Driver Portal Pay Now is primary; Blynk V11 remains the admin backup."
+                )
             prepared = True
 
     if prepared:
         send_to_esp32(f"LCD:{vehicle_id},{duration_str},RM{fee:.2f}")
+        if free:
+            send_to_esp32("PAY:OK")
+            send_to_esp32(f"C:OUT_OK,{vehicle_id}")
         sync_all_to_blynk(extra_updates={"V11": 0})
     return prepared
 
@@ -1565,17 +1617,7 @@ def complete_payment(source="Flask Admin", expected_session_id=None, *, driver_v
             with lock:
                 if state["pending_exit"] and state["pending_exit"]["session_id"] == sid:
                     state["pending_exit"] = None
-                state["exit_authorized"] = {
-                    "session_id": sid,
-                    "vehicle_id": vid,
-                    "bay": bay,
-                    "ir2_cleared": False,
-                    "gate_cmd_accepted": not USE_SERIAL,
-                    "ack_status": "SIM" if not USE_SERIAL else "WAITING_ACK",
-                    "missing_bay_warned": False,
-                }
-                if not USE_SERIAL:
-                    state["gate_out"] = 1
+                _authorize_gate(sid, vid, bay)
                 state["last_event"] = (
                     f"{vid} PAID via {source} -> EXIT_AUTHORIZED. "
                     + ("Waiting for exit clearance." if not USE_SERIAL else "Waiting for Nios II ACK.")
@@ -2494,8 +2536,8 @@ HTML = """
         <div class="sequence-title">EXIT SEQUENCE:</div>
         <div class="exit-seq" id="exit-seq">
         <div id="seq-1" class="seq-step {{ 'is-done' if (state.pending_exit or state.exit_authorized) else ('is-active' if (state.ir2 or state.exit_scan_requested) else '') }}"><b>1. Car Stops at IR2</b><span id="seq-1-note">{{ 'ACTIVE' if (state.ir2 or state.exit_scan_requested or state.pending_exit or state.exit_authorized) else 'WAITING FOR VEHICLE' }}</span></div>
-        <div id="seq-2" class="seq-step {{ 'is-done' if state.exit_authorized else ('is-active' if state.pending_exit else '') }}"><b>2. Prompt Fee</b><span id="seq-fee">{{ ('PROMPT: RM ' + '%.2f'|format(state.pending_exit.fee)) if state.pending_exit else ('PAYMENT CONFIRMED' if state.exit_authorized else 'WAITING FOR EXIT SCAN') }}</span></div>
-        <div id="seq-3" class="seq-step {{ 'is-done' if state.exit_authorized else ('is-pay' if state.pending_exit else '') }}"><b>3. Pay at Kiosk</b><span id="seq-3-note">{{ 'PAID' if state.exit_authorized else ('PENDING' if state.pending_exit else 'AWAITING PAYMENT') }}</span></div>
+        <div id="seq-2" class="seq-step {{ 'is-done' if state.exit_authorized else ('is-active' if state.pending_exit else '') }}"><b>2. Prompt Fee</b><span id="seq-fee">{{ ('PROMPT: RM ' + '%.2f'|format(state.pending_exit.fee)) if state.pending_exit else (('RM 0.00' if state.exit_authorized.free else 'PAYMENT CONFIRMED') if state.exit_authorized else 'WAITING FOR EXIT SCAN') }}</span></div>
+        <div id="seq-3" class="seq-step {{ 'is-done' if state.exit_authorized else ('is-pay' if state.pending_exit else '') }}"><b>3. Pay if due</b><span id="seq-3-note">{{ ('FREE' if state.exit_authorized.free else 'PAID') if state.exit_authorized else ('PENDING' if state.pending_exit else 'AWAITING PAYMENT') }}</span></div>
         <div id="seq-4" class="seq-step {{ ('is-done' if state.exit_authorized.get('ir2_cleared') else 'is-active') if state.exit_authorized else '' }}"><b>4. Gate Opens</b><span id="seq-4-note">{{ 'EXIT CLEARED' if (state.exit_authorized and state.exit_authorized.get('ir2_cleared')) else ('GATE RELEASED' if state.exit_authorized else 'LOCKED') }}</span></div>
         </div>
       </div>
@@ -2530,12 +2572,12 @@ HTML = """
             {% endfor %}
           </div>
             <div class="map-stop-warning" role="status" aria-live="polite">
-              <div class="map-warning-title"><span class="warning-icon">!</span> STOP &amp; PAY BEFORE EXIT</div>
-              <div class="map-warning-copy">GATE LOCKED UNTIL PAYMENT IS CONFIRMED</div>
+              <div class="map-warning-title"><span class="warning-icon">!</span> STOP AT EXIT KIOSK</div>
+              <div class="map-warning-copy">PAY IF DUE. WAIT FOR EXIT AUTHORIZATION.</div>
               <div id="exit-kiosk" class="kiosk-box {{ 'is-pending' if state.pending_exit else ('is-paid' if state.exit_authorized else '') }}">
                 <div class="kiosk-lbl">EXIT PAYMENT KIOSK</div>
-                <div id="exit-kiosk-val" class="kiosk-val">{{ ('RM ' + '%.2f'|format(state.pending_exit.fee)) if (state.pending_exit and state.pending_exit.fee is not none) else ('UNPAID' if state.pending_exit else ('PAID' if state.exit_authorized else 'READY')) }}</div>
-                <div id="exit-kiosk-sub" class="kiosk-sub">{% if state.pending_exit %}{{ state.pending_exit.vehicle_id }} - UNPAID{% elif state.exit_authorized %}{{ state.exit_authorized.vehicle_id }} - PAID{% else %}PAY BEFORE EXIT{% endif %}</div>
+                <div id="exit-kiosk-val" class="kiosk-val">{{ ('RM ' + '%.2f'|format(state.pending_exit.fee)) if (state.pending_exit and state.pending_exit.fee is not none) else ('UNPAID' if state.pending_exit else (('FREE' if state.exit_authorized.free else 'PAID') if state.exit_authorized else 'READY')) }}</div>
+                <div id="exit-kiosk-sub" class="kiosk-sub">{% if state.pending_exit %}{{ state.pending_exit.vehicle_id }} - UNPAID{% elif state.exit_authorized %}{{ state.exit_authorized.vehicle_id }} - {{ 'FREE' if state.exit_authorized.free else 'PAID' }}{% else %}CHECK FEE AT EXIT{% endif %}</div>
               </div>
             </div>
           </div>
@@ -2615,7 +2657,7 @@ HTML = """
           <div class="hud-row"><span>Vehicle ID</span><b id="hud-veh">{{ state.pending_exit.vehicle_id if state.pending_exit else (state.exit_authorized.vehicle_id if state.exit_authorized else (state.pending_entry.vehicle_id if state.pending_entry else 'STANDBY')) }}</b></div>
           <div class="hud-row"><span>Position</span><b id="hud-pos">{{ 'EXIT KIOSK (IR2)' if state.pending_exit else ('EXIT RELEASE' if state.exit_authorized else ('ENTRY GATE (IR1)' if state.pending_entry else 'IDLE DECK')) }}</b></div>
           <div class="hud-row"><span>Motion</span><b id="hud-mot">{{ 'STOPPED (PAY)' if state.pending_exit else ('DEPARTING' if state.exit_authorized else ('WAITING SCAN' if state.pending_entry else 'IDLE')) }}</b></div>
-          <div class="hud-row"><span>Fee Due</span><b id="hud-fee">{{ ('RM ' + '%.2f'|format(state.pending_exit.fee)) if (state.pending_exit and state.pending_exit.fee is not none) else ('UNPAID' if state.pending_exit else ('PAID' if state.exit_authorized else '-')) }}</b></div>
+          <div class="hud-row"><span>Fee Due</span><b id="hud-fee">{{ ('RM ' + '%.2f'|format(state.pending_exit.fee)) if (state.pending_exit and state.pending_exit.fee is not none) else ('UNPAID' if state.pending_exit else (('FREE' if state.exit_authorized.free else 'PAID') if state.exit_authorized else '-')) }}</b></div>
           <div class="hud-row"><span>Gate State</span><b id="hud-gate">{{ 'LOCKED' if state.pending_exit else ('OPEN' if (state.exit_authorized or state.gate_out or state.gate_in) else 'CLOSED') }}</b></div>
           <div class="hud-row"><span>Sensors</span><b id="hud-sens">{{ ('IR1:' + ('ON' if state.ir1 else 'OFF') + ' / IR2:' + ('ON' if state.ir2 else 'OFF')) }}</b></div>
           <div class="hud-row"><span>Deck Load</span><b id="hud-occ">{{ (4 - state.free_slots) ~ ' / 4 OCC' }}</b></div>
@@ -2630,7 +2672,7 @@ HTML = """
         </select>
         <button class="btn" type="submit">Save billing mode</button>
       </form>
-      <p class="action-text" id="billing-help">RM {{ "%.2f"|format(hourly_rate) }} per started hour. Existing sessions keep their mode. The AI clock is independent.</p>
+      <p class="action-text" id="billing-help">Real-Time includes 2 free hours, then RM {{ "%.2f"|format(hourly_rate) }} per started extra hour. Demo charges from the first hour. Existing sessions keep their mode.</p>
       <form class="form-row" method="post" action="/set_hour" data-form="clock">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <label for="sim-hour-select">Clock for AI test</label>
@@ -2696,7 +2738,7 @@ HTML = """
       {% if state.pending_exit %}
       <section class="card alert-amber" data-session-id="{{ state.pending_exit.session_id }}">
         <h3>Vehicle Waiting for Payment (PAYMENT_PENDING)</h3>
-        <p class="action-text"><b class="px-vehicle">{{ state.pending_exit.vehicle_id }}</b> | Billed Duration: <b class="px-dur">{{ state.pending_exit.duration_str }}</b> | Fee: <b>RM <span class="px-fee">{{ '%.2f'|format(state.pending_exit.fee) }}</span></b></p>
+        <p class="action-text"><b class="px-vehicle">{{ state.pending_exit.vehicle_id }}</b> | Billed duration (hh:mm:ss): <b class="px-dur">{{ state.pending_exit.duration_display }}</b> | Fee: <b>RM <span class="px-fee">{{ '%.2f'|format(state.pending_exit.fee) }}</span></b></p>
         <div class="action-forms">
           <form method="post" action="/confirm_pay">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -2711,7 +2753,7 @@ HTML = """
     <div id="exit-authorized-slot">
       {% if state.exit_authorized %}
       <section class="card {{ 'alert-red' if (use_serial and state.exit_authorized.bay not in (1, 2, 3, 4)) else 'alert-purple' }}" data-session-id="{{ state.exit_authorized.session_id }}">
-        <h3>Payment Confirmed &mdash; Waiting to Clear Exit (EXIT_AUTHORIZED)</h3>
+        <h3>{% if state.exit_authorized.free %}Free parking · RM 0.00 · {{ state.exit_authorized.duration_display }}{% else %}Payment Confirmed{% endif %} &mdash; Waiting to Clear Exit (EXIT_AUTHORIZED)</h3>
         <p class="action-text"><b class="ea-vehicle">{{ state.exit_authorized.vehicle_id }}</b> (<span class="ea-bay">Bay {{ state.exit_authorized.bay if state.exit_authorized.bay in (1, 2, 3, 4) else 'MISSING - reconcile manually' }}</span>) | IR2 Cleared: <b class="ea-ir2">{{ 'YES' if state.exit_authorized.ir2_cleared else 'WAITING' }}</b> | Gate ACK: <b class="ea-ack">{{ state.exit_authorized.ack_status }}</b></p>
         <div class="action-forms">
           <form method="post" action="/resend_exit_cmd">
@@ -2742,7 +2784,7 @@ HTML = """
       <div class="card-head"><h3>SQLite Database: parking_sessions</h3><span class="card-meta" id="sessions-count">Latest {{ rows|length }} rows</span></div>
       <div class="table-wrap">
         <table data-tbl="sessions">
-          <thead><tr><th>ID</th><th>Vehicle</th><th>Bay</th><th>Entry</th><th>Billing Cutoff</th><th>Paid At</th><th>Physical Exit</th><th>Cancelled</th><th>Min (Live / Billed)</th><th>Fee (RM)</th><th>Payment</th><th>Session State</th></tr></thead>
+          <thead><tr><th>ID</th><th>Vehicle</th><th>Bay</th><th>Entry</th><th>Billing Cutoff</th><th>Paid At</th><th>Physical Exit</th><th>Cancelled</th><th>Duration (hh:mm:ss)</th><th>Fee (RM)</th><th>Payment</th><th>Session State</th></tr></thead>
           <tbody id="sessions-tbody">
             {% for r in rows %}
             <tr>
@@ -2753,9 +2795,9 @@ HTML = """
               <td>{{ r.bay_number if r.bay_number is not none else 'Pending' }}</td>
               <td>{{ r.entry_time }}</td><td>{{ r.billing_time or '-' }}</td><td>{{ r.payment_time or '-' }}</td>
               <td>{{ r.exit_time or '-' }}</td><td>{{ r.cancelled_at or '-' }}</td>
-              <td>{% if r.session_status == 'ACTIVE' %}<span class="live-dur" data-billing="{{ r.billing_mode }}" data-entry-ms="{{ r.entry_ms }}">calculating...</span>{% else %}{{ '%.1f'|format(r.duration_minutes) if r.duration_minutes is not none else '-' }}{% endif %}<br><small>{{ 'Demo' if r.billing_mode == 'demo' else 'Real-Time' }}</small></td>
+              <td>{% if r.session_status == 'ACTIVE' %}<span class="live-dur" data-billing="{{ r.billing_mode }}" data-entry-ms="{{ r.entry_ms }}">calculating...</span>{% else %}{{ r.duration_display or '-' }}{% endif %}<br><small>{{ 'Demo' if r.billing_mode == 'demo' else 'Real-Time' }}</small></td>
               <td>{{ '%.2f'|format(r.parking_fee) if r.parking_fee is not none else '-' }}</td>
-              <td>{{ r.payment_status }}</td>
+              <td>{{ 'FREE' if r.parking_fee == 0 and r.payment_status == 'PAID' else r.payment_status }}</td>
               <td><span class="badge st-{{ r.session_status }}">{{ r.session_status }}</span></td>
             </tr>
             {% endfor %}
@@ -2933,9 +2975,10 @@ HTML = """
       setCls("exit-barrier", "barrier-bar " + (outOpen ? "is-open" : (px ? "is-locked" : "")));
       setCls("exit-beam", "ir-beam " + ((st.ir2 || px) ? "on" : ""));
       // A single moving sprite is used for transit; occupied bays show their parked SVG only at rest.
+      const settlement = ea && ea.free ? "FREE" : "PAID";
       setCls("exit-kiosk", "kiosk-box " + (px ? "is-pending" : (ea ? "is-paid" : "")));
-      setTxt("exit-kiosk-val", (px && px.fee !== null && px.fee !== undefined) ? ("RM " + fmt(px.fee, 2)) : (px ? "UNPAID" : (ea ? "PAID" : "READY")));
-      setTxt("exit-kiosk-sub", px ? ((px.vehicle_id || "") + " - UNPAID") : (ea ? ((ea.vehicle_id || "") + " - PAID") : "PAY BEFORE EXIT"));
+      setTxt("exit-kiosk-val", (px && px.fee !== null && px.fee !== undefined) ? ("RM " + fmt(px.fee, 2)) : (px ? "UNPAID" : (ea ? settlement : "READY")));
+      setTxt("exit-kiosk-sub", px ? ((px.vehicle_id || "") + " - UNPAID") : (ea ? ((ea.vehicle_id || "") + " - " + settlement) : "CHECK FEE AT EXIT"));
       setCls("drive-strip", "drive-strip road-flow-strip " + (px ? "is-exit" : ((inOpen || outOpen) ? "is-go" : "")));
       setTxt("drive-msg", px ? "STOP AT EXIT KIOSK - PAY FIRST" : (ea ? "EXIT RELEASED - DRIVE OUT" : (inOpen ? "ENTRY GATE OPEN - PROCEED" : ((st.ir2 || st.exit_scan_requested) ? "VEHICLE APPROACHING EXIT - SCAN QR" : "ONE-WAY TRAFFIC CORRIDOR"))));
       const s1 = document.getElementById("seq-1"), s2 = document.getElementById("seq-2"), s3 = document.getElementById("seq-3"), s4 = document.getElementById("seq-4");
@@ -2948,16 +2991,16 @@ HTML = """
         const seq1Note = document.getElementById("seq-1-note");
         const seq3Note = document.getElementById("seq-3-note");
         const seq4Note = document.getElementById("seq-4-note");
-        if (feeSpan) feeSpan.textContent = px ? ("PROMPT: RM " + fmt(px.fee, 2)) : (ea ? "PAYMENT CONFIRMED" : "WAITING FOR EXIT SCAN");
+        if (feeSpan) feeSpan.textContent = px ? ("PROMPT: RM " + fmt(px.fee, 2)) : (ea ? (ea.free ? "RM 0.00" : "PAYMENT CONFIRMED") : "WAITING FOR EXIT SCAN");
         if (seq1Note) seq1Note.textContent = (st.ir2 || st.exit_scan_requested || px || ea) ? "ACTIVE" : "WAITING FOR VEHICLE";
-        if (seq3Note) seq3Note.textContent = ea ? "PAID" : (px ? "PENDING" : "AWAITING PAYMENT");
+        if (seq3Note) seq3Note.textContent = ea ? settlement : (px ? "PENDING" : "AWAITING PAYMENT");
         if (seq4Note) seq4Note.textContent = ea ? (ea.ir2_cleared ? "EXIT CLEARED" : "GATE RELEASED") : "LOCKED";
       }
       const setHud = (id, t, c) => { const el = document.getElementById(id); if (el) { el.textContent = t; el.className = c || ""; } };
       setHud("hud-veh", px ? (px.vehicle_id || "-") : (ea ? (ea.vehicle_id || "-") : (pe ? (pe.vehicle_id || "-") : "STANDBY")), "");
       setHud("hud-pos", px ? "EXIT KIOSK (IR2)" : (ea ? "EXIT RELEASE" : (pe ? "ENTRY GATE (IR1)" : "IDLE DECK")), px ? "warn-t" : (ea ? "ok-t" : ""));
       setHud("hud-mot", px ? "STOPPED (PAY)" : (ea ? "DEPARTING" : (pe ? "WAITING SCAN" : "IDLE")), px ? "err-t" : (ea ? "ok-t" : ""));
-      setHud("hud-fee", (px && px.fee !== null && px.fee !== undefined) ? ("RM " + fmt(px.fee, 2)) : (px ? "UNPAID" : (ea ? "PAID" : "-")), px ? "warn-t" : (ea ? "ok-t" : ""));
+      setHud("hud-fee", (px && px.fee !== null && px.fee !== undefined) ? ("RM " + fmt(px.fee, 2)) : (px ? "UNPAID" : (ea ? settlement : "-")), px ? "warn-t" : (ea ? "ok-t" : ""));
       setHud("hud-gate", px ? "LOCKED" : ((outOpen || inOpen) ? "OPEN" : "CLOSED"), px ? "err-t" : ((outOpen || inOpen) ? "ok-t" : ""));
       setHud("hud-sens", "IR1:" + (st.ir1 ? "ON" : "OFF") + " / IR2:" + (st.ir2 ? "ON" : "OFF"), (st.ir1 || st.ir2) ? "warn-t" : "");
       setHud("hud-occ", (4 - Number(st.free_slots || 0)) + " / 4 OCC", "");
@@ -3008,9 +3051,10 @@ HTML = """
       document.querySelectorAll(".live-dur").forEach(el => {
         const ms = Number(el.dataset.entryMs || 0);
         if (!ms) return;
-        const minPerSec = el.dataset.billing === "demo" ? 6 : 1 / 60;
-        const mins = Math.max(0, (nowMs - ms) / 1000) * minPerSec;
-        el.textContent = mins.toFixed(1) + " (" + String(Math.floor(mins/60)).padStart(2,"0") + ":" + String(Math.floor(mins%60)).padStart(2,"0") + ") live";
+        const scale = el.dataset.billing === "demo" ? 360 : 1;
+        const seconds = Math.floor(Math.max(0, nowMs - ms) * scale / 1000);
+        el.textContent = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+          .map(n => String(n).padStart(2, "0")).join(":") + " live";
       });
     }
     function renderPendingEntry(pe, sec, timedOut) {
@@ -3036,11 +3080,11 @@ HTML = """
       if (!px) { slot.innerHTML = ""; return; }
       const cur = slot.querySelector("section[data-session-id]");
       if (cur && cur.dataset.sessionId === String(px.session_id)) {
-        cur.querySelector(".px-vehicle").textContent = px.vehicle_id || ""; cur.querySelector(".px-dur").textContent = px.duration_str || ""; cur.querySelector(".px-fee").textContent = fmt(px.fee, 2); return;
+        cur.querySelector(".px-vehicle").textContent = px.vehicle_id || ""; cur.querySelector(".px-dur").textContent = px.duration_display || ""; cur.querySelector(".px-fee").textContent = fmt(px.fee, 2); return;
       }
       slot.innerHTML = '<section class="card alert-amber" data-session-id="' + esc(px.session_id) + '">' +
         '<h3>Vehicle Waiting for Payment (PAYMENT_PENDING)</h3>' +
-        '<p class="action-text"><b class="px-vehicle">' + esc(px.vehicle_id) + '</b> | Billed Duration: <b class="px-dur">' + esc(px.duration_str) + '</b> | Fee: <b>RM <span class="px-fee">' + esc(fmt(px.fee, 2)) + '</span></b></p>' +
+        '<p class="action-text"><b class="px-vehicle">' + esc(px.vehicle_id) + '</b> | Billed duration (hh:mm:ss): <b class="px-dur">' + esc(px.duration_display) + '</b> | Fee: <b>RM <span class="px-fee">' + esc(fmt(px.fee, 2)) + '</span></b></p>' +
         '<div class="action-forms"><form method="post" action="/confirm_pay">' + hInput("csrf_token", CSRF_TOKEN) + hInput("session_id", px.session_id) + '<button class="btn btn-amber" type="submit">Confirm Payment (Admin Backup)</button></form></div></section>';
     }
     function renderExitAuthorized(ea, useSerial) {
@@ -3058,7 +3102,7 @@ HTML = """
         ? '<form method="post" action="/sim_exit_clear">' + hInput("csrf_token", CSRF_TOKEN) + hInput("session_id", ea.session_id) + '<button class="btn btn-success" type="submit">Vehicle Cleared Exit (Complete Session)</button></form>'
         : '<form method="post" action="/manual_complete_exit">' + hInput("csrf_token", CSRF_TOKEN) + hInput("session_id", ea.session_id) + '<label class="checkbox-label"><input type="checkbox" name="confirm_override" value="1" required> Confirm vehicle physically cleared / missing-bay override</label><button class="btn btn-danger" type="submit">Manual Complete Exit</button></form>';
       slot.innerHTML = '<section class="' + cls + '" data-session-id="' + esc(ea.session_id) + '">' +
-        '<h3>Payment Confirmed &mdash; Waiting to Clear Exit (EXIT_AUTHORIZED)</h3>' +
+        '<h3>' + (ea.free ? 'Free parking · RM 0.00 · ' + esc(ea.duration_display) : 'Payment Confirmed') + ' &mdash; Waiting to Clear Exit (EXIT_AUTHORIZED)</h3>' +
         '<p class="action-text"><b class="ea-vehicle">' + esc(ea.vehicle_id) + '</b> (<span class="ea-bay">' + esc(bayLbl) + '</span>) | IR2 Cleared: <b class="ea-ir2">' + esc(ir2Txt) + '</b> | Gate ACK: <b class="ea-ack">' + esc(ea.ack_status) + '</b></p>' +
         '<div class="action-forms"><form method="post" action="/resend_exit_cmd">' + hInput("csrf_token", CSRF_TOKEN) + hInput("session_id", ea.session_id) + '<button class="btn btn-secondary" type="submit">Resend C:OUT_OK</button></form>' + clearForm + '</div></section>';
     }
@@ -3596,12 +3640,12 @@ HTML = """
       document.getElementById("sessions-count").textContent = "Latest " + rows.length + " rows";
       document.getElementById("sessions-tbody").innerHTML = rows.map(r => {
         const bayTxt = (r.bay_number !== null && r.bay_number !== undefined) ? String(r.bay_number) : "Pending";
-        const dur = r.session_status === "ACTIVE" ? '<span class="live-dur" data-billing="' + esc(r.billing_mode) + '" data-entry-ms="' + Number(r.entry_ms || 0) + '">calculating...</span>' : fmt(r.duration_minutes, 1);
+        const dur = r.session_status === "ACTIVE" ? '<span class="live-dur" data-billing="' + esc(r.billing_mode) + '" data-entry-ms="' + Number(r.entry_ms || 0) + '">calculating...</span>' : esc(r.duration_display || "-");
         const stCls = "badge st-" + String(r.session_status || "").replace(/[^A-Z0-9_]/g, "");
         return "<tr><td>" + esc(r.session_id) + "</td><td><b>" + esc(r.vehicle_id) + "</b>" +
           (["ACTIVE","PAYMENT_PENDING","EXIT_AUTHORIZED"].includes(r.session_status)
             ? ' <button type="button" class="btn btn-secondary" data-pass="' + Number(r.session_id) + '" data-vehicle="' + esc(r.vehicle_id) + '">Driver PIN</button>' : "") +
-          "</td><td>" + esc(bayTxt) + "</td><td>" + esc(r.entry_time) + "</td><td>" + esc(r.billing_time || "-") + "</td><td>" + esc(r.payment_time || "-") + "</td><td>" + esc(r.exit_time || "-") + "</td><td>" + esc(r.cancelled_at || "-") + "</td><td>" + dur + "<br><small>" + (r.billing_mode === "demo" ? "Demo" : "Real-Time") + "</small></td><td>" + fmt(r.parking_fee, 2) + "</td><td>" + esc(r.payment_status) + '</td><td><span class="' + stCls + '">' + esc(r.session_status) + "</span></td></tr>";
+          "</td><td>" + esc(bayTxt) + "</td><td>" + esc(r.entry_time) + "</td><td>" + esc(r.billing_time || "-") + "</td><td>" + esc(r.payment_time || "-") + "</td><td>" + esc(r.exit_time || "-") + "</td><td>" + esc(r.cancelled_at || "-") + "</td><td>" + dur + "<br><small>" + (r.billing_mode === "demo" ? "Demo" : "Real-Time") + "</small></td><td>" + fmt(r.parking_fee, 2) + "</td><td>" + (r.parking_fee === 0 && r.payment_status === "PAID" ? "FREE" : esc(r.payment_status)) + '</td><td><span class="' + stCls + '">' + esc(r.session_status) + "</span></td></tr>";
       }).join("");
       renderScores(data.ai_metrics);
       document.getElementById("ai-tbody").innerHTML = (data.ai_rows || []).map(a => {
@@ -6259,15 +6303,6 @@ MY_PARKING_HTML = """
       setPollBadge(false);
     }
 
-    function formatDuration(mins) {
-      if (mins === null || mins === undefined) return "Not billed yet";
-      const total = Number(mins);
-      if (!Number.isFinite(total)) return "-";
-      const hh = String(Math.floor(total / 60)).padStart(2, "0");
-      const mm = String(Math.floor(total % 60)).padStart(2, "0");
-      return hh + ":" + mm + " (" + total.toFixed(1) + " min)";
-    }
-
     function makeRow(label, value, badgeClass) {
       const row = document.createElement("div");
       row.className = "row";
@@ -6368,6 +6403,7 @@ MY_PARKING_HTML = """
         top.appendChild(feeBox);
         ticket.appendChild(top);
 
+        const free = d.parking_fee === 0 && d.payment_status === "PAID";
         const stepper = document.createElement("div");
         stepper.className = "stepper";
         if (st === "CANCELLED") {
@@ -6376,11 +6412,11 @@ MY_PARKING_HTML = """
           stepper.appendChild(makeStep("Closed", "cancelled"));
         } else if (st === "COMPLETED") {
           stepper.appendChild(makeStep("Parked", "done"));
-          stepper.appendChild(makeStep("Paid", "done"));
+          stepper.appendChild(makeStep(free ? "Free" : "Paid", "done"));
           stepper.appendChild(makeStep("Exited", "done"));
         } else if (st === "EXIT_AUTHORIZED") {
           stepper.appendChild(makeStep("Parked", "done"));
-          stepper.appendChild(makeStep("Paid", "done"));
+          stepper.appendChild(makeStep(free ? "Free" : "Paid", "done"));
           stepper.appendChild(makeStep("Ready to Exit", "now"));
         } else if (st === "PAYMENT_PENDING") {
           stepper.appendChild(makeStep("Parked", "done"));
@@ -6398,13 +6434,13 @@ MY_PARKING_HTML = """
         body.appendChild(makeRow("Vehicle", d.vehicle_id || id));
         body.appendChild(makeRow("Bay", d.bay_number !== null && d.bay_number !== undefined ? String(d.bay_number) : "Pending assignment"));
         body.appendChild(makeRow("Entry", d.entry_time || "-"));
-        body.appendChild(makeRow("Billing mode", d.billing_mode === "demo" ? "Demo (10s = 1 hour)" : "Real-Time"));
+        body.appendChild(makeRow("Billing mode", d.billing_mode === "demo" ? "Demo (10s = 1 hour)" : "Real-Time (2 hours free)"));
         body.appendChild(makeRow("Billing Cutoff", d.billing_time || "Not billed yet"));
-        body.appendChild(makeRow("Paid At", d.payment_time || "Not paid yet"));
+        body.appendChild(makeRow("Paid At", free ? "No payment needed" : d.payment_time || "Not paid yet"));
         body.appendChild(makeRow("Physical Exit", d.exit_time || "Not exited yet"));
-        body.appendChild(makeRow("Duration", formatDuration(d.duration_minutes)));
+        body.appendChild(makeRow("Duration (hh:mm:ss)", d.duration_display || "Not billed yet"));
         body.appendChild(makeRow("Fee", d.parking_fee === null || d.parking_fee === undefined ? "Not billed" : "RM " + Number(d.parking_fee).toFixed(2)));
-        body.appendChild(makeRow("Payment", d.payment_status || "-", d.payment_status ? "pay-" + d.payment_status : ""));
+        body.appendChild(makeRow("Payment", free ? "FREE" : d.payment_status || "-", d.payment_status ? "pay-" + d.payment_status : ""));
         body.appendChild(makeRow("Status", st || "-", st ? "st-" + st : ""));
         ticket.appendChild(body);
 
@@ -6429,7 +6465,7 @@ MY_PARKING_HTML = """
         if (st === "PAYMENT_PENDING") {
           note.textContent = "Your fee is ready. Use Pay Now above to confirm the simulated payment. Blynk V11 remains available as the admin backup.";
         } else if (st === "EXIT_AUTHORIZED") {
-          note.textContent = "Payment confirmed. Exit is authorized; the bay remains occupied until the exit sensor confirms that the vehicle has cleared.";
+          note.textContent = (free ? "Free parking. " : "Payment confirmed. ") + "Exit is authorized; the bay remains occupied until the exit sensor confirms that the vehicle has cleared.";
         } else if (OPEN_STATES.has(st)) {
           note.textContent = "Auto-refreshing every 3 seconds while your session is active. Payment is simulated through the existing project workflow; no real bank payment is processed.";
         } else {
@@ -6785,6 +6821,7 @@ def api_vehicle_session(vehicle_id):
     if row is None:
         return _driver_error()
     result = dict(row)
+    result["duration_display"] = billed_label(row)
     # Do not expose a live fee estimate that differs from the backend's checkout billing.
     response = jsonify(result)
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
@@ -7240,6 +7277,10 @@ def scan_vehicle(gate):
 
     if not prepare_exit(vehicle_id):
         return ("Exit checkout failed; check the dashboard event.", 409)
+    with lock:
+        authorized = state["exit_authorized"]
+        if authorized and authorized["vehicle_id"] == vehicle_id and authorized.get("free"):
+            return (f"{vehicle_id} free parking. Exit authorized. No payment required.", 200)
     return (f"{vehicle_id} checkout prepared. Waiting for payment.", 200)
 
 def admin_action_response(success: bool, message: str, failure_status=409):
