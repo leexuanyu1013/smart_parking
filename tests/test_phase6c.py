@@ -192,3 +192,31 @@ class AgentLaunchTests(unittest.TestCase):
             job.close()
         helper.wait(timeout=5)
         helper.stdout.close()
+
+    def test_eof_stops_long_running_agent(self):
+        import sys
+        cmd = [sys.executable, "-c", "import time; print('ready',flush=True); time.sleep(20)"]
+        job = Mock()
+        helper = lp.launch_agent(job, cmd, os.environ.copy(), {})
+        try:
+            self.assertEqual(helper.stdout.readline().strip(), "ready")
+            lp.close_tunnel(helper, job, None)
+            job.close.assert_called_once()
+            self.assertIsNotNone(helper.returncode)
+            self.assertTrue(helper.stdout.closed)
+        finally:
+            if helper.poll() is None:
+                helper.kill()
+                helper.wait(timeout=3)
+
+    def test_slow_output_reader_does_not_block_shutdown(self):
+        proxy, reader, job = Mock(), Mock(), Mock()
+        reader.is_alive.return_value = True
+        proxy.wait.side_effect = [lp.subprocess.TimeoutExpired("helper", 2), 0]
+        proxy.poll.return_value = None
+        lp.close_tunnel(proxy, job, reader)
+        proxy.stdin.close.assert_called_once()
+        job.close.assert_called_once()
+        proxy.kill.assert_called_once()
+        reader.join.assert_called_once_with(timeout=0.25)
+        proxy.stdout.close.assert_not_called()
