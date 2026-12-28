@@ -177,37 +177,48 @@ def phone_status(url):
         conn.close()
 
 
-def monitor_phone(events, children, key, done):
+def monitor_phone(events, children, key, done, notify=None):
+    """Verify without transmitting the invitation. Keep checking in panel mode."""
+    def report(state, message, link=""):
+        if notify:
+            notify(state, message, link)
+        else:
+            print(message)
+            if link:
+                print(link)
+
     try:
         url = tunnel_url(events, children)
     except LaunchError as exc:
         if not done.is_set():
-            print("[PHONE]", exc, "Laptop access remains available.")
+            report("offline", f"{exc} Laptop access remains available.")
         return
-    for attempt in range(1, 21):
-        if done.is_set():
-            return
+    invite = url + "/?invite=" + key
+    attempts = 0
+    while not done.is_set():
         status = phone_status(url)
         if done.is_set():
             return
+        attempts += 1
         if status == "ready":
-            print("\n[PHONE READY] Private HTTPS link. Open once per phone browser.")
-            print(url + "/?invite=" + key)
-            print("After opening, use /scan or /admin on the same site. Keep the link private.")
+            report("ready", "[PHONE READY] Private HTTPS link. Open once per phone browser.", invite)
+            attempts = 0
+        elif attempts >= 20:
+            if status == "DNS lookup failed":
+                report("unverified", "[PHONE UNVERIFIED] Try mobile data with Wi-Fi off. Laptop access remains available.", invite)
+            else:
+                report("offline", f"{status}. Laptop access remains available.")
+        else:
+            if attempts in (1, 6, 12):
+                report("checking", f"{status}. Retrying in the background.")
+            if done.wait(3):
+                return
+            continue
+        if not notify or done.wait(20):
             return
-        if attempt in (1, 6, 12):
-            print(f"[PHONE] {status}. Retrying in the background. Laptop access is ready.")
-        if done.wait(3):
-            return
-    if status == "DNS lookup failed":
-        print("[PHONE UNVERIFIED] Laptop DNS failed. Try this private link on mobile data.")
-        print(url + "/?invite=" + key)
-    else:
-        print(f"[PHONE] {status}. Try a different network or restart for a new tunnel.")
-    print("Laptop access remains available. Do not refresh an old Cloudflare tab.")
 
 
-def run(job, server, tunnel, port, open_browser, stop):
+def run(job, server, tunnel, port, open_browser, stop, notify=None):
     key = secrets.token_urlsafe(32)
     laptop_key = secrets.token_urlsafe(32)
     done = threading.Event()
@@ -222,15 +233,20 @@ def run(job, server, tunnel, port, open_browser, stop):
                     laptop_port = alternate.getsockname()[1]
         env = dict(os.environ, PARKING_LAPTOP_KEY=laptop_key, PARKING_LAPTOP_PORT=str(laptop_port), PARKING_LAUNCH_INVITE=key, HOST=LOCAL, PORT=str(port),
                    TRUST_PROXY="1", COOKIE_SECURE="1", USE_HTTPS="0", PYTHONUNBUFFERED="1")
+        hidden = {"creationflags": subprocess.CREATE_NO_WINDOW} if notify and os.name == "nt" else {}
         print("[1/2] Starting Waitress in simulation mode...")
         app = children["Parking server"] = subprocess.Popen(
-            server, cwd=ROOT, stdin=subprocess.PIPE, env=env)
+            server, cwd=ROOT, stdin=subprocess.PIPE, env=env,
+            stdout=subprocess.DEVNULL if hidden else None,
+            stderr=subprocess.DEVNULL if hidden else None, **hidden)
         job.add(app)
         if "-Command" in server:
             app.stdin.write(b"run\r\n")
         app.stdin.close()
         deadline = time.monotonic() + 60
         while not (ready(port, key) and ready(laptop_port, laptop_key, "parking-local-access")):
+            if stop():
+                return
             check_children(children)
             if time.monotonic() >= deadline:
                 raise LaunchError("Waitress did not pass the private access check. Tunnel was not started.")
@@ -238,7 +254,12 @@ def run(job, server, tunnel, port, open_browser, stop):
 
         local_link = f"http://{LOCAL}:{laptop_port}/?invite={laptop_key}"
         print("[LAPTOP READY] Private local link. Do not share or screenshot it.")
-        print(local_link)
+        if stop():
+            return
+        if notify:
+            notify("laptop", "Waitress ready", local_link)
+        else:
+            print(local_link)
         print("Keep this window open. Press Q here to stop both services.")
         try:
             open_browser(local_link)
@@ -253,18 +274,22 @@ def run(job, server, tunnel, port, open_browser, stop):
             proxy = children["Cloudflare"] = subprocess.Popen(
                 [*tunnel, "tunnel", "--no-autoupdate", "--url", f"http://{LOCAL}:{port}"],
                 cwd=ROOT, env=public_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **hidden)
             job.add(proxy)
             events = queue.Queue()
             threading.Thread(target=read_tunnel, args=(proxy.stdout, events), daemon=True).start()
-            threading.Thread(target=monitor_phone, args=(events, children.copy(), key, done),
+            threading.Thread(target=monitor_phone, args=(events, children.copy(), key, done, notify),
                              daemon=True).start()
         except (LaunchError, OSError) as exc:
+            if notify:
+                notify("offline", str(exc), "")
             print("[PHONE]", exc, "Laptop access remains available.")
         while not stop():
             check_children({"Parking server": app})
             if "Cloudflare" in children and children["Cloudflare"].poll() is not None:
                 done.set()
+                if notify:
+                    notify("disconnected", "Cloudflare stopped.", "")
                 print("[PHONE] Cloudflare stopped. Laptop access remains available.")
                 children.pop("Cloudflare").stdout.close()
             time.sleep(0.25)
@@ -279,16 +304,21 @@ def run(job, server, tunnel, port, open_browser, stop):
                 child.stdout.close()
 
 
-def main():
+def start(stop, notify=None):
     if os.name != "nt":
         raise LaunchError("Use launch.cmd on Windows.")
-    import msvcrt
     path = os.environ.get("CLOUDFLARED_EXE") or shutil.which("cloudflared.exe")
     tunnel = [str(Path(path).resolve())] if path and Path(path).is_file() else None
     port = check_port(os.getenv("PORT", "5000"))
     server = server_command()
-    run(WindowsJob(), server, tunnel, port, os.startfile,
-        lambda: msvcrt.kbhit() and msvcrt.getwch().lower() == "q")
+    run(WindowsJob(), server, tunnel, port, os.startfile, stop, notify)
+
+
+def main():
+    if os.name != "nt":
+        raise LaunchError("Use launch.cmd on Windows.")
+    import msvcrt
+    start(lambda: msvcrt.kbhit() and msvcrt.getwch().lower() == "q")
 
 
 if __name__ == "__main__":
