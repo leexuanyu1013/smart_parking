@@ -40,6 +40,7 @@ smart_parking/
 │   ├── test_baseline.py
 │   ├── test_occupancy_history.py
 │   ├── test_forecast_evaluation.py
+│   ├── test_billing_modes.py
 │   ├── test_ai_demo.py
 │   ├── test_visualisation.py
 │   ├── test_parking_workflow.py
@@ -147,10 +148,23 @@ The baseline source defines these defaults in `parking_system.py`:
 - `SERIAL_PORT = "COM4"`: change to the actual ESP32 COM port when enabling serial mode.
 - `BAUD_RATE = 115200`.
 - `FLASK_HOST = "127.0.0.1"`: local-machine binding by default.
-- `DEMO_TIME_SCALE = True`: accelerated demonstration billing; 10 real seconds represent 60 demo minutes (one billed hour).
+- `DEMO_TIME_SCALE = True`: initial billing default for a new database or its first billing upgrade.
 - `RATE_PER_HOUR = 2.00`.
 
 These are source-level settings, not all environment variables. Review the current application code before changing them. Do not expose the development server to a LAN or the public internet without reviewing authentication, CSRF protection, proxy configuration, and all public API/gate routes.
+
+## Billing for new entries
+
+On the Admin Dashboard, open **Live Bays & Hardware Deck**, choose **Billing for new entries** above the AI clock, then click **Save billing mode**. The choice persists in SQLite across restarts. Both modes charge RM2 per started hour, with a one-hour minimum.
+
+| Mode | One billed hour | Fee for 10 real minutes |
+| --- | --- | --- |
+| Demo | 10 seconds | RM120 |
+| Real-Time | 60 minutes | RM2 |
+
+Each entry records its own mode, including scans waiting for a bay. Check the session duration column or the driver ticket to see which mode applies. Switching modes leaves existing fees, the AI forecast clock and simulated payment behavior unchanged.
+
+Back up parking.db before the first startup. The automatic upgrade adds billing_settings and parking_sessions.billing_mode. Older records lack a stored mode, so the upgrade assumes the previous DEMO_TIME_SCALE setting for them. It preserves stored fees. Avoid running an older version against active mixed-mode sessions because it ignores the saved mode.
 
 ## Run the application
 
