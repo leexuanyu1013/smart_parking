@@ -1498,16 +1498,16 @@ def prepare_exit(vehicle_id: str) -> bool:
             elapsed_sec = max(1.0, (billing_dt - entry_dt).total_seconds())
             if row["billing_mode"] == "demo":
                 duration_mins = round((elapsed_sec / 10.0) * 60.0, 1)
-                started_hours = max(1, math.ceil(duration_mins / 60.0))
+                billable_hours = max(1, math.ceil(duration_mins / 60.0))
             else:
                 # Entry and cutoff timestamps are stored to the second.
                 seconds = max(0, int((billing_dt - entry_dt).total_seconds()))
                 duration_mins = seconds / 60.0
-                started_hours = math.ceil(max(0, seconds - 7200) / 3600)
-            fee = started_hours * RATE_PER_HOUR
+                billable_hours = max(0, seconds // 3600 - 1)
+            fee = billable_hours * RATE_PER_HOUR
             # Settle zero balances atomically. PAID is the existing exit interlock.
             # No money was collected, so leave payment_time empty.
-            free = row["billing_mode"] == "real" and started_hours == 0
+            free = row["billing_mode"] == "real" and billable_hours == 0
             hrs = int(duration_mins // 60)
             mins = int(duration_mins % 60)
             duration_str = f"{hrs:02d}:{mins:02d}"
@@ -2672,7 +2672,7 @@ HTML = """
         </select>
         <button class="btn" type="submit">Save billing mode</button>
       </form>
-      <p class="action-text" id="billing-help">Real-Time includes 2 free hours, then RM {{ "%.2f"|format(hourly_rate) }} per started extra hour. Demo charges from the first hour. Existing sessions keep their mode.</p>
+      <p class="action-text" id="billing-help">Real-Time is free under 2 hours. At exactly 2 hours, RM {{ "%.2f"|format(hourly_rate) }} is due. The fee increases by the same amount at each full hour after that. Demo charges from the first hour. Existing sessions keep their mode.</p>
       <form class="form-row" method="post" action="/set_hour" data-form="clock">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <label for="sim-hour-select">Clock for AI test</label>
@@ -6434,7 +6434,7 @@ MY_PARKING_HTML = """
         body.appendChild(makeRow("Vehicle", d.vehicle_id || id));
         body.appendChild(makeRow("Bay", d.bay_number !== null && d.bay_number !== undefined ? String(d.bay_number) : "Pending assignment"));
         body.appendChild(makeRow("Entry", d.entry_time || "-"));
-        body.appendChild(makeRow("Billing mode", d.billing_mode === "demo" ? "Demo (10s = 1 hour)" : "Real-Time (2 hours free)"));
+        body.appendChild(makeRow("Billing mode", d.billing_mode === "demo" ? "Demo (10s = 1 hour)" : "Real-Time (free under 2 hours)"));
         body.appendChild(makeRow("Billing Cutoff", d.billing_time || "Not billed yet"));
         body.appendChild(makeRow("Paid At", free ? "No payment needed" : d.payment_time || "Not paid yet"));
         body.appendChild(makeRow("Physical Exit", d.exit_time || "Not exited yet"));
