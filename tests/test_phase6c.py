@@ -1,0 +1,118 @@
+"""Phase 6C offline regression checks."""
+import os
+import io
+import json
+import queue
+import threading
+import unittest
+from unittest.mock import Mock, patch
+import launch_parking as lp
+
+ORIGIN = "http://127.0.0.1:5000"
+URL = "https://sample-test.ngrok-free.app"
+
+
+class TunnelTests(unittest.TestCase):
+    def discover(self, **modify):
+        item = dict(name="parking-test", upstream={"url": ORIGIN}, url=URL)
+        item.update(modify)
+        with patch.object(lp.http.client, "HTTPConnection") as client:
+            response = client.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps({"endpoints": [item]}).encode()
+            return lp.ngrok_url("parking-test", ORIGIN)
+
+    def test_free_domains(self):
+        for suffix in ("app", "dev"):
+            url = URL[:-3] + suffix
+            self.assertEqual(self.discover(url=url), url)
+
+    def test_reject_unrelated_endpoint(self):
+        self.assertIsNone(self.discover(name="another"))
+        self.assertIsNone(self.discover(upstream={"url": ORIGIN+"1"}))
+        for url in (URL+".invalid", URL+"/path", URL.replace("https:", "http:")):
+            self.assertIsNone(self.discover(url=url))
+
+    def test_probe_has_no_invitation(self):
+        with patch.object(lp.http.client, "HTTPSConnection") as client:
+            conn = client.return_value
+            conn.getresponse.return_value.status = 403
+            conn.getresponse.return_value.read.return_value = b"full private link"
+            self.assertEqual(lp.phone_status(URL), "ready")
+            self.assertEqual(conn.request.call_args.args, ("GET", "/api/status"))
+            self.assertIn("ngrok-skip-browser-warning", conn.request.call_args.kwargs["headers"])
+
+    def simulate(self, mode):
+        app = Mock()
+        app.poll.return_value = None
+        agent = Mock(stdout=None)
+        agent.poll.return_value = 1 if mode == "exit" else None
+        cf = Mock(stdout=io.StringIO("https://example.trycloudflare.com\nRegistered tunnel connection\n"))
+        cf.poll.return_value = None
+        requests = queue.Queue()
+        log = []
+        def receive(kind, msg, link):
+            log.append((kind, msg, link))
+            if mode == "switch" and kind == "ready" and link.startswith(URL):
+                requests.put("Cloudflare")
+        def stop():
+            if len(log) > 20:
+                self.fail("unexpected retry")
+            return any(k == "ready" and (mode != "switch" or "trycloudflare" in link)
+                       for k, _, link in log)
+        def spawn(cmd, **kwargs):
+            self.assertNotIn("ADMIN_PASSWORD", kwargs["env"])
+            self.assertNotIn("PARKING_LAUNCH_INVITE", kwargs["env"])
+            self.assertNotIn("NGROK_AUTHTOKEN", kwargs["env"])
+            if cmd[0] == "ngrok":
+                self.assertIn("--inspect=false", cmd)
+                if mode == "error":
+                    raise OSError("bad executable")
+                return agent
+            return cf
+        with patch.dict(os.environ, ADMIN_PASSWORD="dummy", NGROK_AUTHTOKEN="dummy"), \
+                patch.object(lp.subprocess, "Popen", side_effect=spawn), \
+                patch.object(lp, "ngrok_url", return_value=URL), \
+                patch.object(lp, "phone_status", return_value="ready"):
+            lp.supervise_phone(Mock(), app, ["cloudflare"], None if mode=="missing" else ["ngrok"],
+                               5000, "demo", stop, receive, requests, {})
+        app.kill.assert_not_called()
+        if mode == "ok":
+            agent.kill.assert_called_once()
+            cf.kill.assert_not_called()
+            self.assertEqual(log[-1][-1], URL+"/?invite=demo")
+        else:
+            cf.kill.assert_called_once()
+            self.assertEqual(log[-1][-1], "https://example.trycloudflare.com/?invite=demo")
+        if mode == "switch":
+            agent.kill.assert_called_once()
+
+    def test_primary(self):
+        self.simulate("ok")
+
+    def test_manual_switch(self):
+        self.simulate("switch")
+
+    def test_missing(self):
+        self.simulate("missing")
+
+    def test_early_exit(self):
+        self.simulate("exit")
+
+    def test_spawn_failure(self):
+        self.simulate("error")
+
+    def test_timeout(self):
+        app = Mock()
+        app.poll.return_value = None
+        agent = Mock(stdout=None)
+        agent.poll.return_value = None
+        states = []
+        with patch.object(lp.subprocess, "Popen", return_value=agent), \
+                patch.object(lp, "check_ngrok"), patch.object(lp, "time") as clock:
+            clock.monotonic.side_effect = [0, 46]
+            lp.supervise_phone(Mock(), app, ["cf"], ["ngrok"], 5000, "key",
+                               lambda: "Cloudflare" in states,
+                               lambda k, m, u: states.append(m), queue.Queue(), {})
+        self.assertIn("Cloudflare", states)
+        self.assertTrue(any("timed out" in msg for msg in states))
