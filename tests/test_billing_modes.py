@@ -161,11 +161,11 @@ class BillingTests(IsolatedParking, unittest.TestCase):
         self.assertEqual(data["state"]["pending_exit"]["duration_display"], "00:01:08")
         self.assertEqual(data["state"]["pending_exit"]["fee"], 2)
 
-    def test_free_through_two_hours_and_clearance_required(self):
+    def test_free_before_two_hours_and_clearance_required(self):
         self.save("real")
         self.assertTrue(p.record_entry("CAR001", 1))
         self.mock_send.reset_mock()
-        row = self.checkout(7200)
+        row = self.checkout(7199)
         self.assertEqual(row["parking_fee"], 0)
         self.assertIsNone(row["payment_time"])
         self.assertEqual(row["session_status"], "EXIT_AUTHORIZED")
@@ -182,22 +182,47 @@ class BillingTests(IsolatedParking, unittest.TestCase):
         self.assertTrue(p.finalize_exit(expected_session_id=row["session_id"]))
         self.assertEqual(p.state["bays"][0], 0)
 
-    def test_first_charge_after_two_hours(self):
+    def test_first_charge_at_two_hours(self):
         self.save("real")
         self.assertTrue(p.record_entry("CAR001", 1))
-        row = self.checkout(7201)
+        row = self.checkout(7200)
         self.assertEqual(row["parking_fee"], 2)
         self.assertEqual(row["session_status"], "PAYMENT_PENDING")
         self.assertIsNone(p.state["exit_authorized"])
-        self.assertEqual(p.state["pending_exit"]["duration_display"], "02:00:01")
+        self.assertEqual(p.state["pending_exit"]["duration_display"], "02:00:00")
         self.assertTrue(p.complete_payment(expected_session_id=row["session_id"]))
 
     def test_three_hours(self):
         self.save("real")
         self.assertTrue(p.record_entry("CAR001", 1))
-        self.assertEqual(self.checkout(10800)["parking_fee"], 2)
+        self.assertEqual(self.checkout(10800)["parking_fee"], 4)
 
     def test_three_hours_plus_one_second(self):
         self.save("real")
         self.assertTrue(p.record_entry("CAR001", 1))
         self.assertEqual(self.checkout(10801)["parking_fee"], 4)
+
+    def test_real_7201_seconds(self):
+        self.save("real")
+        self.assertTrue(p.record_entry("CAR001", 1))
+        self.assertEqual(self.checkout(7201)["parking_fee"], 2)
+
+    def test_real_10799_seconds(self):
+        self.save("real")
+        self.assertTrue(p.record_entry("CAR001", 1))
+        self.assertEqual(self.checkout(10799)["parking_fee"], 2)
+
+    def test_real_14399_seconds(self):
+        self.save("real")
+        self.assertTrue(p.record_entry("CAR001", 1))
+        self.assertEqual(self.checkout(14399)["parking_fee"], 4)
+
+    def test_real_14400_seconds(self):
+        self.save("real")
+        self.assertTrue(p.record_entry("CAR001", 1))
+        self.assertEqual(self.checkout(14400)["parking_fee"], 6)
+
+    def test_real_14401_seconds(self):
+        self.save("real")
+        self.assertTrue(p.record_entry("CAR001", 1))
+        self.assertEqual(self.checkout(14401)["parking_fee"], 6)
