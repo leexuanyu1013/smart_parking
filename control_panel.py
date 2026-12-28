@@ -120,6 +120,7 @@ class Panel(QWidget):
         self.setStyleSheet(STYLE)
         self.setMinimumWidth(750)
         self.resize(808, 570)
+        self.shutdown_error = False
         self.stop_event = threading.Event()
         self.events = queue.Queue()
         self.switches = queue.Queue()
@@ -232,15 +233,22 @@ class Panel(QWidget):
                 kind, message, link = self.events.get_nowait()
             except queue.Empty:
                 break
+            if self.stop_event.is_set() and kind not in ("ended", "error"):
+                continue
             if kind == "ended":
                 self.ended = True
                 self.timer.stop()
                 self.switch_btn.setEnabled(False)
-                if self.stop_event.is_set():
+                if self.stop_event.is_set() and not self.shutdown_error:
                     self.close()
                     return
+                self.stop_btn.setEnabled(True)
                 self.stop_btn.setText("Close")
             elif kind == "error":
+                if self.stop_event.is_set():
+                    self.shutdown_error = True
+                    self.footer.setText("Shutdown could not be confirmed. Check the parking processes before restarting.")
+                    return
                 self.local = ""
                 self.open_btn.setEnabled(False)
                 set_status(self.waitress, "Stopped", RED, message)
@@ -320,11 +328,20 @@ class Panel(QWidget):
             event.accept()
             return
         event.ignore()
+        if self.stop_event.is_set():
+            return
         self.stop_event.set()
+        self.local = self.phone = ""
+        for btn in (self.switch_btn, self.open_btn, self.toggle_btn, self.copy_btn):
+            btn.setEnabled(False)
+        set_status(self.waitress, "Stopping", GOLD, "Closing the local website.")
+        set_status(self.cloudflare, "Stopping", GOLD, "Closing phone access.")
+        self.hint.setText("Phone link disabled.")
         self.stop_btn.setEnabled(False)
         self.stop_btn.setText("Stopping…")
         self.footer.setText("Stopping Waitress and the phone tunnel…")
-        self.code.clear()
+        self.draw_code()
+        self.code.setText("Stopping…")
 
 
 if __name__ == "__main__":
