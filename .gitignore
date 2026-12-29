@@ -51,3 +51,5 @@ Thumbs.db
 # dataset.csv
 # parking_history.csv
 # synthetic_parking_4bay.csv
+# Private laptop address, Wi-Fi credentials and device key
+parking_secrets.h
