@@ -189,6 +189,84 @@ class Bridge(IsolatedParking, unittest.TestCase):
             headers = self.signing(EMPTY)
         self.assertEqual(self.dev.post("/esp", data=EMPTY, headers=headers).status_code, 409)
 
+    def test_ir1_held_park_before_close_and_rearm(self):
+        sid = self.admitted()
+        self.repeat("P:1,0,0,1,0,0,3,1,0")
+        self.assertEqual(self.row(sid)["bay_number"], 2)
+        self.assertEqual(p.state["gate_in"], 1)
+        self.assertEqual(p.state["ir1"], 1)
+        self.assertTrue(p.build_admin_state_snapshot()["ir1_hold"])
+        self.assertEqual(p.build_admin_state_snapshot()["parked"]["bay"], 2)
+        self.post("P:1,0,0,1,0,0,3,0,0")
+        self.assertEqual(self.action("/scan/entry", vehicle_id="CAR002").status_code, 409)
+        self.post("P:0,0,0,1,0,0,3,0,0")
+        self.post("P:1,0,0,1,0,0,3,0,0")
+        self.assertEqual(self.action("/scan/entry", vehicle_id="CAR002").status_code, 200)
+
+    def test_delayed_feedback_uses_stable_candidate_without_resend(self):
+        self.entry()
+        pe = p.state["pending_entry"]
+        self.assertEqual(self.post(ENTER), "C:IN_OK")
+        pe["wifi_until"] -= 5
+        for _ in range(3):
+            self.assertEqual(self.post("P:1,0,0,1,0,0,3,0,0"), "")
+        self.assertIsNone(self.row(pe["session_id"])["bay_number"])
+        self.assertEqual(pe["candidate"], 2)
+        self.assertEqual(p.build_admin_state_snapshot()["pending_entry"]["motion"], "VERIFYING BAY")
+        self.assertEqual(self.post("P:1,0,0,1,0,0,3,1,0"), "")
+        self.assertEqual(self.row(pe["session_id"])["bay_number"], 2)
+
+    def test_late_after_deadline_requires_recovery(self):
+        self.entry()
+        self.post(ENTER)
+        pe = p.state["pending_entry"]
+        pe["feedback_until"] -= 11
+        self.repeat("P:1,0,0,1,0,0,3,1,0")
+        self.assertEqual(pe["candidate"], 2)
+        self.assertFalse(pe["gate_cmd_accepted"])
+        self.assertIsNone(self.row(pe["session_id"])["bay_number"])
+        self.assertEqual(p.build_admin_state_snapshot()["pending_entry"]["motion"], "VERIFY ENTRY")
+        self.assertEqual(self.action("/assign_pending_bay", session_id=pe["session_id"], bay=2).status_code, 200)
+
+    def test_feedback_after_ir1_clear(self):
+        self.entry()
+        self.post(ENTER)
+        self.assertEqual(self.post(EMPTY), "")
+        self.repeat("P:0,0,0,1,0,0,3,1,0")
+        self.assertIsNone(p.state["pending_entry"])
+        self.assertEqual(p.get_sessions()[0]["bay_number"], 2)
+
+    def test_uncommanded_gate_cannot_assign(self):
+        self.entry()
+        self.repeat("P:1,0,0,1,0,0,3,1,0")
+        self.assertFalse(p.state["pending_entry"]["gate_cmd_accepted"])
+        self.assertIsNone(p.get_sessions()[0]["bay_number"])
+
+    def test_new_ir_cycle_invalidates_pending_feedback(self):
+        self.entry()
+        self.post(ENTER)
+        self.post(EMPTY)
+        self.repeat("P:1,0,0,1,0,0,3,1,0")
+        self.assertTrue(p.state["pending_entry"]["ambiguous"])
+        self.assertIsNone(p.get_sessions()[0]["bay_number"])
+
+    def test_link_loss_disarms_late_feedback(self):
+        self.entry()
+        self.post(ENTER)
+        p.state["last_sensor_at"] -= 6
+        self.repeat("P:1,0,0,1,0,0,3,1,0")
+        self.assertFalse(p.state["pending_entry"]["gate_cmd_accepted"])
+        self.assertIsNone(p.get_sessions()[0]["bay_number"])
+
+    def test_candidate_clears_before_open(self):
+        self.entry()
+        self.post(ENTER)
+        self.repeat("P:1,0,0,1,0,0,3,0,0")
+        self.assertEqual(p.state["pending_entry"]["candidate"], 2)
+        self.post("P:1,0,0,0,0,0,4,1,0")
+        self.assertIsNone(p.state["pending_entry"]["candidate"])
+        self.assertIsNone(p.get_sessions()[0]["bay_number"])
+
     def test_retry_limit(self):
         self.entry()
         self.assertEqual([self.post(ENTER) for _ in range(4)], ["C:IN_OK"]*3 + [""])
