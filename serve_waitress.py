@@ -52,6 +52,22 @@ def laptop_app(environ, start_response):
     return parking_system.app(environ, start_response)
 
 
+def configure_device(raw):
+    import json
+    import re
+    port, speed, level = json.loads(raw)
+    if (not re.fullmatch(r"COM[1-9][0-9]*", port) or speed not in (115200, 9600, 19200, 38400, 57600)
+            or level not in (0, 1)):
+        raise ValueError("Invalid hardware configuration")
+    parking_system.SERIAL_PORT = port
+    parking_system.BAUD_RATE = speed
+    parking_system.IR_ACTIVE_LEVEL = level
+    parking_system.USE_SERIAL = True
+    parking_system.ENABLE_DIRECT_BLYNK = False
+    parking_system.DB_FILE = os.path.join(parking_system.BASE_DIR, "parking_hardware.db")
+    parking_system.state["hw_synced"] = False
+
+
 def main():
     host = os.getenv("HOST", parking_system.FLASK_HOST)
     port = int(os.getenv("PORT", "5000"))
@@ -67,7 +83,15 @@ def main():
             raise RuntimeError("Launcher requires simulation, loopback, secure cookies and admin secrets.")
         configure_demo_access(parking_system.app, invite, laptop_key)
 
+    device = os.environ.pop("PARKING_DEVICE", None)
+    if device:
+        if not invite or not laptop_key or len(laptop_key) < 32 or not laptop_port:
+            raise RuntimeError("Hardware requires a private laptop session")
+        configure_device(device)
     started = parking_system.start_runtime()
+    if device:
+        serve(laptop_app, host="127.0.0.1", port=laptop_port, threads=threads)
+        return
     print(
         f"[WAITRESS] runtime_started={started} | "
         f"serving http://{host}:{port} (threads={threads})"
