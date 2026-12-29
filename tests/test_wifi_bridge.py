@@ -59,11 +59,94 @@ class Bridge(IsolatedParking, unittest.TestCase):
         sid = p.state["pending_entry"]["session_id"]
         self.assertEqual(self.post(ENTER), "C:IN_OK")
         self.assertEqual(self.post("P:1,0,0,0,0,0,4,1,0"), "")
-        self.post(PARK)
+        for _ in range(3):
+            self.post(PARK)
+        self.assertEqual(self.row(sid)["bay_number"], 1)
         self.assertEqual(self.row(sid)["session_status"], "ACTIVE")
         self.post(EXIT)
         self.scan("exit")
         return sid
+
+    def admitted(self):
+        self.entry()
+        self.post(ENTER)
+        self.post("P:1,0,0,0,0,0,4,1,0")
+        return p.state["pending_entry"]["session_id"]
+
+    def repeat(self, packet):
+        for _ in range(3):
+            self.post(packet)
+
+    def test_automatic_after_noise(self):
+        sid = self.admitted()
+        self.post(PARK)
+        self.assertEqual(self.action("/assign_pending_bay", session_id=sid, bay=1).status_code, 409)
+        self.assertIsNone(self.row(sid)["bay_number"])
+        self.assertFalse(p.build_admin_state_snapshot()["pending_entry"]["recovery"])
+        self.repeat("P:0,0,0,1,0,0,3,0,0")
+        self.assertEqual(self.row(sid)["bay_number"], 2)
+
+    def test_ambiguous_recovery(self):
+        sid = self.admitted()
+        self.repeat("P:0,0,0,1,1,0,2,0,0")
+        self.assertIsNone(self.row(sid)["bay_number"])
+        self.assertTrue(p.build_admin_state_snapshot()["pending_entry"]["recovery"])
+        self.assertEqual(self.action("/assign_pending_bay", session_id=sid, bay=4).status_code, 409)
+        self.assertEqual(self.action("/assign_pending_bay", session_id=sid, bay=2).status_code, 200)
+        self.assertEqual(self.row(sid)["bay_number"], 2)
+
+    def test_timeout_requires_review(self):
+        sid = self.admitted()
+        p.state["pending_entry"]["created_ts"] -= 61
+        self.repeat(PARK)
+        self.assertIsNone(self.row(sid)["bay_number"])
+        self.assertTrue(p.build_admin_state_snapshot()["pending_entry"]["recovery"])
+
+    def test_move_expired(self):
+        sid = self.admitted()
+        self.repeat(PARK)
+        self.post(EMPTY)
+        p.state["bay_move"]["until"] -= 21
+        self.repeat("P:0,0,0,1,0,0,3,0,0")
+        self.assertEqual(self.row(sid)["bay_number"], 1)
+
+    def test_conflicting_session_blocks_move(self):
+        sid = self.admitted()
+        self.repeat(PARK)
+        self.insert_session(vehicle="CAR002", bay=2)
+        self.repeat("P:0,0,0,1,0,0,3,0,0")
+        self.assertEqual(self.row(sid)["bay_number"], 1)
+
+    def test_move_keeps_session(self):
+        sid = self.admitted()
+        self.repeat("P:0,0,0,1,0,0,3,0,0")
+        self.post(EMPTY)
+        self.post(PARK)
+        self.assertEqual(self.row(sid)["bay_number"], 2)
+        self.repeat(PARK)
+        self.assertEqual(self.row(sid)["bay_number"], 1)
+        self.assertEqual(self.row(sid)["payment_status"], "UNPAID")
+
+    def test_no_move_across_disconnect(self):
+        sid = self.admitted()
+        self.repeat(PARK)
+        self.post(EMPTY)
+        p.state["last_sensor_at"] -= 6
+        self.repeat("P:0,0,0,1,0,0,3,0,0")
+        self.assertEqual(self.row(sid)["bay_number"], 1)
+
+    def test_no_move_with_two_destinations(self):
+        sid = self.admitted()
+        self.repeat(PARK)
+        self.repeat("P:0,0,0,1,1,0,2,0,0")
+        self.assertEqual(self.row(sid)["bay_number"], 1)
+
+    def test_no_move_during_exit_detection(self):
+        sid = self.admitted()
+        self.repeat(PARK)
+        self.post(EXIT)
+        self.repeat("P:0,0,0,1,0,0,3,0,0")
+        self.assertEqual(self.row(sid)["bay_number"], 1)
 
     def test_paid_checkout_through_clearance(self):
         sid = self.parked()
