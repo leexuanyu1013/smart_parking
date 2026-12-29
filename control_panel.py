@@ -9,9 +9,10 @@ import qrcode
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QPushButton,
-                                QVBoxLayout, QWidget, QDialog, QComboBox)
+                                QVBoxLayout, QWidget, QDialog, QComboBox, QLineEdit)
 
 import launch_parking as launcher
+import wifi_bridge
 
 GOLD, GREEN, MUTED, RED = "#ffc329", "#52df9a", "#a5afbf", "#ff8888"
 STYLE = """
@@ -123,7 +124,7 @@ class ModeDialog(QDialog):
         layout.setSpacing(14)
         layout.addWidget(label("SMART PARKING   /   OPERATING MODE", "badge"))
         self.mode = QComboBox()
-        self.mode.addItems(["Simulation", "Hardware · laptop only"])
+        self.mode.addItems(["Simulation", "Hardware · USB serial (laptop only)", "Hardware · Wi-Fi (ESP32)"])
         layout.addWidget(self.mode)
         self.settings = QWidget()
         form = QVBoxLayout(self.settings)
@@ -138,15 +139,46 @@ class ModeDialog(QDialog):
                 form.addWidget(button("Refresh ports", self.refresh))
         form.addWidget(label("Verify the port and secure the gates before starting."))
         layout.addWidget(self.settings)
+        self.network = QWidget()
+        grid = QVBoxLayout(self.network)
+        grid.addWidget(label("Laptop hotspot IPv4 · ESP32 port 5051", "sub"))
+        self.ip = QComboBox()
+        self.ip.setEditable(True)
+        grid.addWidget(self.ip)
+        grid.addWidget(button("Refresh addresses", self.addresses))
+        self.device_key = QLineEdit()
+        self.device_key.setEchoMode(QLineEdit.Password)
+        self.device_key.setPlaceholderText("Paste the 64-character ESP32 key")
+        grid.addWidget(self.device_key)
+        self.address = label("", "sub")
+        grid.addWidget(self.address)
+        grid.addWidget(label("Signed firmware required. Keep the gates secured."))
+        layout.addWidget(self.network)
         self.go = button("Start server", self.accept, "primary")
         layout.addWidget(self.go)
         self.port.currentIndexChanged.connect(
             lambda: self.go.setEnabled(bool(self.port.currentData())))
+        self.ip.currentTextChanged.connect(self.check_wifi)
+        self.device_key.textChanged.connect(self.check_wifi)
         self.mode.currentIndexChanged.connect(self.refresh)
         self.refresh()
 
+    def addresses(self):
+        self.ip.clear()
+        self.ip.addItems(wifi_bridge.local_ips())
+        self.check_wifi()
+
+    def check_wifi(self):
+        if self.mode.currentIndex() == 2:
+            ip = self.ip.currentText().strip()
+            valid = wifi_bridge.private_ip(ip)
+            self.address.setText(f"http://{ip}:5051/esp" if valid else "Enter your private laptop IPv4 address")
+            self.go.setEnabled(valid and bool(wifi_bridge.KEY.fullmatch(self.device_key.text())))
+
     def refresh(self):
-        hardware = bool(self.mode.currentIndex())
+        wifi = self.mode.currentIndex() == 2
+        self.network.setVisible(wifi)
+        hardware = self.mode.currentIndex() == 1
         self.settings.setVisible(hardware)
         previous = self.port.currentData()
         self.port.clear()
@@ -165,9 +197,13 @@ class ModeDialog(QDialog):
             if previous and self.port.findData(previous) >= 0:
                 self.port.setCurrentIndex(self.port.findData(previous))
         self.go.setEnabled(not hardware or bool(self.port.currentData()))
+        if wifi:
+            self.addresses()
         QTimer.singleShot(0, self.adjustSize)
 
     def selection(self):
+        if self.mode.currentIndex() == 2:
+            return ("wifi", self.ip.currentText().strip(), self.device_key.text())
         if self.mode.currentIndex():
             return self.port.currentData(), int(self.speed.currentText()), 1 - self.level.currentIndex()
 
@@ -176,6 +212,7 @@ class Panel(QWidget):
     def __init__(self, start=launcher.start, hardware=None):
         super().__init__()
         self.hardware = hardware
+        self.wifi = bool(hardware and hardware[0] == "wifi")
         self.setWindowTitle("Smart Parking | Control Panel")
         self.setStyleSheet(STYLE)
         self.setMinimumWidth(750)
@@ -210,7 +247,7 @@ class Panel(QWidget):
         self.switch_btn.setEnabled(False)
         header.addWidget(self.switch_btn)
         header.addSpacing(6)
-        header.addWidget(label("HARDWARE" if hardware else "SIMULATION", "badge"))
+        header.addWidget(label("WI-FI" if self.wifi else "HARDWARE" if hardware else "SIMULATION", "badge"))
         main.addLayout(header)
         columns = QHBoxLayout()
         columns.setSpacing(16)
@@ -237,7 +274,7 @@ class Panel(QWidget):
         set_status(self.cloudflare, "Waiting", MUTED, "Waiting for Waitress.")
         right = card(columns)
         row = QHBoxLayout()
-        row.addWidget(label("HARDWARE CHECK" if hardware else "PHONE ACCESS", "tag"))
+        row.addWidget(label("HARDWARE CHECK" if hardware and not self.wifi else "PHONE ACCESS", "tag"))
         row.addStretch()
         self.toggle_btn = button("Hide QR", self.toggle)
         self.toggle_btn.setEnabled(False)
@@ -263,7 +300,10 @@ class Panel(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
         self.timer.start(125)
-        if hardware:
+        if self.wifi:
+            self.sensor = service(left, "ESP32 · Wi-Fi")
+            set_status(self.sensor, "Waiting", GOLD, f"http://{hardware[1]}:5051/esp")
+        elif hardware:
             self.switch_btn.hide()
             self.copy_btn.hide()
             self.toggle_btn.hide()
@@ -323,6 +363,8 @@ class Panel(QWidget):
                 set_status(self.waitress, "Stopped", RED, message)
                 self.update_phone("disconnected", "Server stopped.", "")
                 self.footer.setText("Close this window and relaunch after correcting the error.")
+            elif kind == "wifi":
+                set_status(self.sensor, message, GREEN if message == "Synced" else GOLD, link)
             elif kind == "sensor":
                 self.code.setText({"Synced": "Sensor data received.\n\nVerify each bay and IR sensor on the dashboard before testing gates.",
                                    "Stale": "No recent readings. Gate commands blocked.",
@@ -332,7 +374,7 @@ class Panel(QWidget):
                 self.local = link
                 self.open_btn.setEnabled(True)
                 set_status(self.waitress, "Online", GREEN, "Laptop website ready. Local access works without Cloudflare.")
-                if self.hardware:
+                if self.hardware and not self.wifi:
                     continue
                 set_status(self.cloudflare, "Connecting", GOLD, "Checking the new HTTPS address…")
             elif kind == "fallback":
