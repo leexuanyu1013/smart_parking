@@ -148,11 +148,11 @@ class ApiSecurityTests(IsolatedParking, unittest.TestCase):
         sid = self.insert_session(bay=None)
         parking.restore_runtime_state()
         self.session(admin=True)
-        r = self.post_admin("/cancel_pending_entry", session_id=sid)
+        r = self.post_admin("/cancel_pending_entry", session_id=sid, confirm="1", reason="Sensor error")
         self.assertEqual(r.status_code, 200)
         self.assertTrue(r.json["action_success"])
         self.assertEqual(self.row(sid)["session_status"], "CANCELLED")
-        r = self.post_admin("/cancel_pending_entry", session_id=sid)
+        r = self.post_admin("/cancel_pending_entry", session_id=sid, confirm="1", reason="Sensor error")
         self.assertEqual(r.status_code, 409)
         self.assertFalse(r.json["action_success"])
 
