@@ -79,15 +79,31 @@ def main():
         if (len(invite) < 32 or host != "127.0.0.1" or parking_system.USE_SERIAL
                 or not parking_system.app.config["SESSION_COOKIE_SECURE"]
                 or not parking_system.ADMIN_PASSWORD or not os.getenv("FLASK_SECRET_KEY")):
-            raise RuntimeError("Launcher requires simulation, loopback, secure cookies and admin secrets.")
+            raise RuntimeError("Launcher requires loopback, secure cookies and admin secrets.")
         configure_demo_access(parking_system.app, invite, laptop_key)
 
     device = os.environ.pop("PARKING_DEVICE", None)
-    if device:
+    wifi = os.environ.pop("PARKING_WIFI", None)
+    if device or wifi is not None:
         if not invite or not laptop_key or len(laptop_key) < 32 or not laptop_port:
             raise RuntimeError("Hardware requires a private laptop session")
-        configure_device(device)
+        if wifi is not None:
+            import json
+            import wifi_bridge
+            ip, key = json.loads(wifi)
+            if device or not wifi_bridge.private_ip(ip):
+                raise RuntimeError("Select one private LAN adapter")
+            parking_system.USE_WIFI = parking_system.USE_SERIAL = True
+            parking_system.IR_ACTIVE_LEVEL = 1
+            parking_system.state["hw_synced"] = False
+            parking_system.DB_FILE = os.path.join(parking_system.BASE_DIR, "parking_hardware.db")
+            bridge = create_server(wifi_bridge.device_app(parking_system, key), host=ip, port=5051,
+                                   threads=2, max_request_body_size=128, channel_timeout=5)
+        else:
+            configure_device(device)
     started = parking_system.start_runtime()
+    if wifi is not None:
+        Thread(target=bridge.run, daemon=True, name="esp-http").start()
     if device:
         serve(laptop_app, host="127.0.0.1", port=laptop_port, threads=threads)
         return
