@@ -1,7 +1,6 @@
 import math
 import os
 import hmac
-import queue
 import secrets
 from functools import wraps
 import sqlite3
@@ -10,21 +9,12 @@ import time
 from datetime import datetime, timedelta
 
 import numpy as np
-import requests
 from flask import Flask, redirect, render_template_string, request, url_for, jsonify, session, make_response
 
 # ==================== CONFIGURATION ====================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "parking.db")
 MODEL_FILE = os.path.join(BASE_DIR, "parking_model.pkl")
-
-# Set False once ESP32 publishes directly to Blynk (never run two clients on one token)
-ENABLE_DIRECT_BLYNK = True
-ENABLE_EXTRA_AI_PINS = False  # Flip True after creating V12 (String) and V13 (Integer 0-100) in Blynk
-BLYNK_SERVER = "sgp1.blynk.cloud"       # Check Blynk.Console region if HTTP 308 appears
-# Supply the rotated token through the BLYNK_TOKEN environment variable; never hard-code it.
-BLYNK_TOKEN = os.environ.get("BLYNK_TOKEN", "")
-BLYNK_POLL_INTERVAL = 1.5               # Poll V11 while payment is pending; set Blynk widget to Switch mode
 
 USE_SERIAL = False          # Keep False for software simulation; True when ESP32 is connected
 SERIAL_PORT = "COM4"        # Verify in Windows Device Manager -> Ports (COM & LPT)
@@ -927,71 +917,22 @@ def predict_ai_risk(occupied: int, sim_hour, log_pred=True, *, history=None):
     except Exception as exc:
         return "AI ERROR", None, None, None, f"Prediction failed: {exc}", ""
 
-# ==================== BLYNK HTTPS SYNC (V0-V13) ====================
-def blynk_batch_update(updates: dict):
-    if not ENABLE_DIRECT_BLYNK or not BLYNK_TOKEN or BLYNK_TOKEN == "YOUR_BLYNK_AUTH_TOKEN":
-        return
-    url = f"https://{BLYNK_SERVER}/external/api/batch/update"
-    params = {"token": BLYNK_TOKEN, **updates}
-    try:
-        r = requests.get(url, params=params, timeout=3)
-        if r.status_code == 308:
-            print(f"[BLYNK] Wrong region! Redirect URL: {r.headers.get('Location')}")
-        elif r.status_code != 200:
-            print(f"[BLYNK] Update error {r.status_code}: {r.text}")
-    except Exception as e:
-        print(f"[BLYNK] Network warning: {e}")
-
-_blynk_queue = queue.Queue(maxsize=32)
-_blynk_worker_started = False
-
-
-def _blynk_worker():
-    while True:
-        payload = _blynk_queue.get()
-        try:
-            blynk_batch_update(payload)
-        except Exception as exc:
-            print(f"[BLYNK] Queue worker warning: {exc}")
-        finally:
-            _blynk_queue.task_done()
-
-
-def blynk_get_pay_button():
-    """Returns 1, 0, or None on network/API failure (never fakes 0 on error)."""
-    if not ENABLE_DIRECT_BLYNK or not BLYNK_TOKEN or BLYNK_TOKEN == "YOUR_BLYNK_AUTH_TOKEN":
-        return None
-    url = f"https://{BLYNK_SERVER}/external/api/get"
-    try:
-        r = requests.get(url, params={"token": BLYNK_TOKEN, "V11": ""}, timeout=3)
-        if r.status_code == 200:
-            val = r.text.strip().strip('[]"')
-            if val in ("1", "1.0"):
-                return 1
-            if val in ("0", "0.0"):
-                return 0
-    except Exception as e:
-        print(f"[BLYNK] Poll warning: {e}")
-    return None
-
 _sync_cond = threading.Condition()
 _sync_pending = False
 _sync_pending_log_pred = False
-_sync_pending_extra = {}
 _sync_submitted_seq = 0
 _sync_completed_seq = 0
 _sync_worker_started = False
 
 
-def _perform_sync_once(extra_updates=None, log_pred=False):
-    """Build a fresh AI/Blynk snapshot away from Flask and serial hot paths."""
+def _perform_sync_once(log_pred=False):
+    """Build a fresh AI snapshot away from Flask and serial hot paths."""
     bays, sim_hour, history = forecast_snapshot()
     occupied = bays.count(1)
     risk, pred_occ_pct, pred_bays, full_prob, debug_text, clamp_note = predict_ai_risk(
         occupied, sim_hour, log_pred=log_pred, history=history
     )
 
-    payload = None
     with lock:
         # Do not apply a prediction calculated against a stale occupancy snapshot.
         if state["bays"] == bays and state["sim_hour"] == sim_hour:
@@ -1003,58 +944,6 @@ def _perform_sync_once(extra_updates=None, log_pred=False):
             state["ai_debug"] = debug_text
             state["ai_clamped_note"] = clamp_note
 
-        if USE_SERIAL and not state["hw_synced"]:
-            print("[BLYNK] Skipping push until first hardware P:/S: packet arrives.")
-            return
-
-        live_bays = list(state["bays"])
-        free_slots = live_bays.count(0)
-        pe = dict(state["pending_exit"]) if state["pending_exit"] else None
-        ea = dict(state["exit_authorized"]) if state["exit_authorized"] else None
-        if pe:
-            v8_txt, v9_txt, v10_txt = pe["vehicle_id"], pe["duration_str"], f"RM {pe['fee']:.2f}"
-        elif ea:
-            label = "FREE" if ea.get("free") else "PAID"
-            v8_txt, v9_txt, v10_txt = f"{ea['vehicle_id']} {label} - Exit Open", label, "Exit Open"
-        else:
-            v8_txt, v9_txt, v10_txt = "No vehicle", "00:00", "RM 0.00"
-
-        cur_risk = state["ai_risk"]
-        cur_prob = state["fullness_prob"]
-        cur_pred_bays = state["pred_bays"]
-        v7_txt = f"{cur_risk} ({cur_prob:.0f}%)" if cur_prob is not None else cur_risk
-        payload = {
-            "V0": free_slots,
-            "V1": live_bays[0], "V2": live_bays[1], "V3": live_bays[2], "V4": live_bays[3],
-            "V5": state["gate_in"],
-            "V6": state["gate_out"],
-            "V7": v7_txt,
-            "V8": v8_txt,
-            "V9": v9_txt,
-            "V10": v10_txt,
-        }
-        if ENABLE_EXTRA_AI_PINS:
-            payload["V12"] = f"{cur_pred_bays:.1f}/4 in 30m" if cur_pred_bays is not None else "N/A"
-            payload["V13"] = int(round(cur_prob)) if cur_prob is not None else 0
-        if extra_updates:
-            payload.update(extra_updates)
-
-    if ENABLE_DIRECT_BLYNK and BLYNK_TOKEN and payload is not None:
-        try:
-            _blynk_queue.put_nowait(payload)
-        except queue.Full:
-            # Retain the newest state if the cloud is slower than local updates.
-            try:
-                _blynk_queue.get_nowait()
-                _blynk_queue.task_done()
-            except queue.Empty:
-                pass
-            try:
-                _blynk_queue.put_nowait(payload)
-            except queue.Full:
-                pass
-
-
 def _ai_sync_worker():
     global _sync_pending, _sync_pending_log_pred, _sync_completed_seq
     while True:
@@ -1062,35 +951,31 @@ def _ai_sync_worker():
             while not _sync_pending:
                 _sync_cond.wait()
             log_pred = _sync_pending_log_pred
-            extra_updates = dict(_sync_pending_extra)
             batch_seq = _sync_submitted_seq
             _sync_pending = False
             _sync_pending_log_pred = False
-            _sync_pending_extra.clear()
 
         try:
-            _perform_sync_once(extra_updates=extra_updates or None, log_pred=log_pred)
+            _perform_sync_once(log_pred=log_pred)
         except Exception as exc:
-            print(f"[SYNC WARN] Background AI/Blynk sync failed: {exc}")
+            print(f"[SYNC WARN] Background AI sync failed: {exc}")
         finally:
             with _sync_cond:
                 _sync_completed_seq = max(_sync_completed_seq, batch_seq)
                 _sync_cond.notify_all()
 
 
-def sync_all_to_blynk(extra_updates=None, log_pred=False, wait=False, wait_timeout=2.0):
-    """Coalesce state changes; never run model inference or Blynk I/O in a request."""
+def refresh_ai_async(log_pred=False, wait=False, wait_timeout=2.0):
+    """Coalesce state changes; never run model inference or network I/O in a request."""
     global _sync_pending, _sync_pending_log_pred, _sync_submitted_seq
     if not _sync_worker_started:
         # Safe fallback for unit tests or calls made before start_runtime().
-        _perform_sync_once(extra_updates=extra_updates, log_pred=log_pred)
+        _perform_sync_once(log_pred=log_pred)
         return
 
     with _sync_cond:
         _sync_pending = True
         _sync_pending_log_pred = _sync_pending_log_pred or bool(log_pred)
-        if extra_updates:
-            _sync_pending_extra.update(extra_updates)
         _sync_submitted_seq += 1
         target_seq = _sync_submitted_seq
         _sync_cond.notify()
@@ -1248,7 +1133,7 @@ def record_entry(vehicle_id: str, bay_num: int) -> bool:
 
     if entry_ok:
         send_to_esp32(f"C:IN_OK,{vehicle_id}")
-        sync_all_to_blynk()
+        refresh_ai_async()
         if not USE_SERIAL:
             def close_entry_gate(expected_gen=gate_gen):
                 time.sleep(3)
@@ -1256,7 +1141,7 @@ def record_entry(vehicle_id: str, bay_num: int) -> bool:
                     if state["gate_in_gen"] != expected_gen:
                         return
                     state["gate_in"] = 0
-                sync_all_to_blynk(log_pred=False)
+                refresh_ai_async(log_pred=False)
             threading.Thread(target=close_entry_gate, daemon=True).start()
     return entry_ok
 
@@ -1269,7 +1154,7 @@ def handle_hardware_entry_scan(vehicle_id: str) -> bool:
     with entry_lock:
         with lock:
             if USE_SERIAL and not state["hw_synced"]:
-                state["last_event"] = "Waiting for initial hardware sensor packet before entry."
+                state["last_event"] = "Waiting for fresh hardware sensor packet before entry."
                 return False
             if state["pending_entry"] is not None:
                 state["last_event"] = (
@@ -1340,12 +1225,12 @@ def handle_hardware_entry_scan(vehicle_id: str) -> bool:
                     if state["gate_in_gen"] != expected_gen:
                         return
                     state["gate_in"] = 0
-                sync_all_to_blynk(log_pred=False)
+                refresh_ai_async(log_pred=False)
 
             threading.Thread(target=close_sim_entry_gate, daemon=True).start()
 
         send_to_esp32(f"C:IN_OK,{vehicle_id}")
-        sync_all_to_blynk()
+        refresh_ai_async()
     return authorized
 
 def assign_bay_to_pending_entry(session_id: int, vehicle_id: str, bay_num: int, source="Sensor") -> bool:
@@ -1419,7 +1304,7 @@ def assign_bay_to_pending_entry(session_id: int, vehicle_id: str, bay_num: int, 
             assigned = True
 
     if assigned:
-        sync_all_to_blynk()
+        refresh_ai_async()
     return assigned
 
 def cancel_pending_entry(source="Flask Manual Cancel", expected_session_id=None) -> bool:
@@ -1461,7 +1346,7 @@ def cancel_pending_entry(source="Flask Manual Cancel", expected_session_id=None)
             cancelled = True
 
     if cancelled:
-        sync_all_to_blynk()
+        refresh_ai_async()
     return cancelled
 
 def _authorize_gate(sid, vid, bay, free=False):
@@ -1581,13 +1466,13 @@ def prepare_exit(vehicle_id: str) -> bool:
                     "session_id": row["session_id"],
                     "vehicle_id": vehicle_id,
                     "bay": row["bay_number"],
-                    "duration_str": duration_str,  # Keep the LCD and Blynk HH:MM format.
+                    "duration_str": duration_str,  # Keep the LCD HH:MM format.
                     "duration_display": duration_label(round(duration_mins * 60)),
                     "fee": fee,
                 }
                 state["last_event"] = (
                     f"{vehicle_id} -> PAYMENT_PENDING. Fee: RM {fee:.2f}. "
-                    "Driver Portal Pay Now is primary; Blynk V11 remains the admin backup."
+                    "Driver Portal Pay Now is primary; an administrator can confirm payment on the dashboard."
                 )
             prepared = True
 
@@ -1596,7 +1481,7 @@ def prepare_exit(vehicle_id: str) -> bool:
         if free:
             send_to_esp32("PAY:OK")
             send_to_esp32(f"C:OUT_OK,{vehicle_id}")
-        sync_all_to_blynk(extra_updates={"V11": 0})
+        refresh_ai_async()
     return prepared
 
 def complete_payment(source="Flask Admin", expected_session_id=None, *, driver_version=None) -> bool:
@@ -1661,7 +1546,7 @@ def complete_payment(source="Flask Admin", expected_session_id=None, *, driver_v
     if paid:
         send_to_esp32("PAY:OK")
         send_to_esp32(f"C:OUT_OK,{vid}")
-        sync_all_to_blynk(extra_updates={"V11": 0})
+        refresh_ai_async()
     return paid
 
 def resend_exit_command(expected_session_id=None) -> bool:
@@ -1740,7 +1625,7 @@ def finalize_exit(source="Simulation Exit Cleared", expected_session_id=None, fo
                 state["exit_in_progress"] = False
 
     if completed:
-        sync_all_to_blynk()
+        refresh_ai_async()
     return completed
 
 # ==================== FULL SERIAL PACKET & ACK PARSER ====================
@@ -1751,10 +1636,6 @@ def parse_serial_line(raw: str):
 
     if USE_SERIAL and not line.startswith(("P:", "S:")) and serial_status() != "Synced":
         return
-    if line == "PAY:BTN":
-        complete_payment(source="Blynk (via ESP32)")
-        return
-
     if line.startswith("ACK:"):
         print(f"[HW ACK] {line}")
         with lock:
@@ -1922,7 +1803,7 @@ def parse_serial_line(raw: str):
     if finalize_sid is not None:
         did_finalize = finalize_exit(source="Hardware Exit Sensor", expected_session_id=finalize_sid)
     if need_sync and not did_assign and not did_finalize:
-        sync_all_to_blynk()
+        refresh_ai_async()
 
 # ==================== BACKGROUND THREADS ====================
 def refresh_forecast():
@@ -1951,41 +1832,6 @@ def ai_forecast_loop():
             print(f"[AI LOOP WARN] {exc}")
         time.sleep(AI_FORECAST_INTERVAL_SEC)
 
-
-def blynk_poll_loop():
-    armed_sid = None
-    prev_v11 = None
-    v11_armed = False
-    stale_warned = False
-
-    while True:
-        if ENABLE_DIRECT_BLYNK:
-            with lock:
-                pe = state["pending_exit"]
-                waiting_sid = pe["session_id"] if pe else None
-
-            if waiting_sid is None or waiting_sid != armed_sid:
-                armed_sid = waiting_sid
-                prev_v11 = None
-                v11_armed = False
-                stale_warned = False
-
-            if waiting_sid is not None:
-                val = blynk_get_pay_button()
-                if val is not None:
-                    if not v11_armed:
-                        if val == 0:
-                            v11_armed = True
-                            prev_v11 = 0
-                        elif not stale_warned:
-                            stale_warned = True
-                            print("[BLYNK WARN] V11 is stuck at 1; waiting for 0 before arming payment.")
-                    else:
-                        if prev_v11 == 0 and val == 1:
-                            complete_payment(source="Blynk App", expected_session_id=waiting_sid)
-                        prev_v11 = val
-
-        time.sleep(BLYNK_POLL_INTERVAL)
 
 def serial_read_loop():
     # Discard incomplete lines on timeout, including the next fragment.
@@ -2569,7 +2415,7 @@ HTML = """
     </section>
 
     <div id="warn-hw-sync" class="card warn {{ '' if (use_serial and not state.hw_synced) else 'hidden' }}">
-      <b>Waiting for initial hardware sensor packet (P:/S:)</b> &mdash; displayed bay counts are recovered from SQLite and Blynk sync is paused until live readings arrive.
+      <b>Waiting for fresh hardware sensor packet (P:/S:)</b> &mdash; displayed bay counts are recovered from SQLite until live readings arrive.
     </div>
     <div id="warn-hw-mismatch" class="card warn {{ '' if state.hw_free_mismatch else 'hidden' }}">
       <b>Sensor Count Mismatch:</b> controller reported FREE=<span id="mismatch-reported">{{ state.hw_free_reported }}</span>, using bay-derived free count (<span id="mismatch-derived">{{ state.free_slots }}</span>) instead.
@@ -6518,7 +6364,7 @@ MY_PARKING_HTML = """
         const note = document.createElement("p");
         note.className = "note";
         if (st === "PAYMENT_PENDING") {
-          note.textContent = "Your fee is ready. Use Pay Now above to confirm the simulated payment. Blynk V11 remains available as the admin backup.";
+          note.textContent = "Your fee is ready. Use Pay Now above to confirm the simulated payment.";
         } else if (st === "EXIT_AUTHORIZED") {
           note.textContent = (free ? "Free parking. " : "Payment confirmed. ") + "Exit is authorized; the bay remains occupied until the exit sensor confirms that the vehicle has cleared.";
         } else if (OPEN_STATES.has(st)) {
@@ -7498,7 +7344,7 @@ def set_hour():
             hh = int(new_hour)
             mm = int(round((new_hour - hh) * 60))
             state["last_event"] = f"AI test clock set to {hh:02d}:{mm:02d}."
-    sync_all_to_blynk(wait=True, wait_timeout=2.0)
+    refresh_ai_async(wait=True, wait_timeout=2.0)
     return admin_action_response(True, "AI test clock updated.")
 
 _runtime_lock = threading.Lock()
@@ -7507,7 +7353,7 @@ _runtime_started = False
 
 def start_runtime():
     """Initialize required runtime state, then start non-blocking background services."""
-    global ser, _runtime_started, _blynk_worker_started, _ai_loader_started, _sync_worker_started
+    global ser, _runtime_started, _ai_loader_started, _sync_worker_started
     with _runtime_lock:
         if _runtime_started:
             return False
@@ -7531,14 +7377,6 @@ def start_runtime():
             threading.Thread(target=serial_read_loop, daemon=True, name="serial-reader").start()
             print(f"[STARTUP] Serial connected in {time.perf_counter() - step_started:.2f}s")
 
-        if ENABLE_DIRECT_BLYNK and BLYNK_TOKEN:
-            if not _blynk_worker_started:
-                threading.Thread(target=_blynk_worker, daemon=True, name="blynk-writer").start()
-                _blynk_worker_started = True
-            threading.Thread(target=blynk_poll_loop, daemon=True, name="blynk-poller").start()
-        elif ENABLE_DIRECT_BLYNK:
-            print("[BLYNK] No BLYNK_TOKEN configured; cloud sync is skipped.")
-
         if not _sync_worker_started:
             _sync_worker_started = True
             threading.Thread(target=_ai_sync_worker, daemon=True, name="ai-sync-worker").start()
@@ -7548,8 +7386,8 @@ def start_runtime():
             _ai_loader_started = True
         threading.Thread(target=ai_forecast_loop, daemon=True, name="ai-forecast-loop").start()
 
-        # Queue a non-blocking initial state/Blynk snapshot; model loading remains asynchronous.
-        sync_all_to_blynk(log_pred=False)
+        # Queue a non-blocking initial state snapshot; model loading remains asynchronous.
+        refresh_ai_async(log_pred=False)
         # Do not run model prediction or external HTTP calls on the Waitress startup path.
         _runtime_started = True
         print(f"[STARTUP] Ready to serve requests in {time.perf_counter() - startup_started:.2f}s")
