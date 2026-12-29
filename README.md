@@ -323,3 +323,23 @@ Scan one vehicle at IR1. After the controller reports the entry gate open, park 
 For a move, start with both gates closed, beams clear and no entry or checkout underway. Move one car from Bay 2 to empty Bay 1. Within 20 seconds the old bay should clear and the new layout should arrive three times. Check that the same session now lists Bay 1. The server checks the original layout against all unfinished sessions and changes only the bay number. Sensor readings cannot prove identity or detect two cars swapping places.
 
 If the pending entry is ambiguous, interrupted, restored or reaches 60 seconds, physically verify the car before using recovery. Choose its occupied, unclaimed bay. After a conflicting move, compare the session list with the deck and restore the original positions before retrying. Existing assigned sessions are never remapped just because the server starts. Simulation and USB retain their existing workflows.
+
+## Phase 7A.10 · Admin vehicle recovery
+
+After signing in, open **SQLite Database → Actions → Manage**. All unfinished sessions are listed alongside the most recent 20 records. **Manage entry** opens the same window for a waiting vehicle. The details include timestamps, payment status and recovery history. Use **View** on a closed row.
+
+| Session | Available recovery |
+|---|---|
+| ACTIVE, waiting | Confirm the occupied bay when recovery is available, or cancel the mistaken entry |
+| ACTIVE, assigned | Correct the bay or cancel an erroneous unpaid session |
+| PAYMENT_PENDING | Reset the unpaid quote to resume billing from the original entry, or cancel an erroneous session |
+| EXIT_AUTHORIZED, including free exits | Verify the vehicle before retrying an exit approval. Complete manually only after physical departure |
+| CANCELLED or COMPLETED | Read only |
+
+For cancellation, choose a reason, check the vehicle and session ID, then confirm. Cancellation stops billing, ends driver access and preserves the original record and any previous quote. It is not a refund or an exit authorization. Use Driver PIN to replace a lost PIN privately for an open session. Reopen Manage to see updated history.
+
+In hardware mode, check the actual vehicle before changing its bay. Only fresh, occupied, unclaimed destinations qualify. A cancellation can clear a mistaken record during a disconnect. It cannot recall a gate command already delivered. Keep the gate area clear, check the hardware independently and verify any occupied bay warning. No cancellation changes a physical sensor or operates a gate. In simulation a cancellation frees the simulated bay. Hardware checkout reset needs clear IR2 and a closed exit. Manual completion additionally requires a clear assigned bay. A resend request is logged separately from physical acknowledgement.
+
+On startup each database gets an admin_recovery_log table and session index. It records successful corrections, assignments, cancellations, resets, PIN issuance/replacement, manual completions and exit resend requests. No PIN digits are recorded. The shared admin login does not distinguish individual operators. Back up each database before upgrading. No firmware or model changes are required.
+
+Test using a disposable simulation session. Correct to an empty bay, scan an exit with a fee, reset checkout, then cancel with a reason. Verify the cancelled row remains and the other sessions stay unchanged. On hardware, separately verify that cancelling an erroneous test record does not change the occupied sensor or move either gate.
