@@ -1650,6 +1650,78 @@ def finalize_exit(source="Simulation Exit Cleared", expected_session_id=None, fo
     return completed
 
 # ==================== FULL SERIAL PACKET & ACK PARSER ====================
+BAY_CONFIRMATIONS = 3
+MOVE_WINDOW_SEC = 20
+
+
+def recovery_allowed(pe):
+    return (not USE_WIFI or pe.get("ambiguous") or
+            time.monotonic() - pe["created_ts"] >= PENDING_ENTRY_TIMEOUT_SEC or
+            (not pe.get("gate_cmd_accepted") and not pe.get("wifi_until")))
+
+
+def stable_bays(record, bays):
+    # Count authenticated reports, never dashboard polls.
+    if record.get("observed") != bays:
+        record.update(observed=list(bays), repeats=0)
+    record["repeats"] += 1
+    return record["repeats"] >= BAY_CONFIRMATIONS
+
+
+def wifi_move(previous, current, idle):
+    """Under state lock. Only infer one departure followed by one arrival."""
+    move = state.pop("bay_move", None)
+    if not idle:
+        return
+    now = time.monotonic()
+    if move is None:
+        if not any(a and not b for a, b in zip(previous, current)):
+            return
+        move = dict(before=previous, until=now + MOVE_WINDOW_SEC)
+    before = move["before"]
+    left = [i for i in range(4) if before[i] and not current[i]]
+    arrived = [i for i in range(4) if current[i] and not before[i]]
+    if current == before:
+        return
+    if (now > move["until"] or len(left) != 1 or len(arrived) > 1 or
+            move.get("destination") not in (None, *arrived)):
+        state["last_event"] = "Uncertain bay movement. Check the physical bays and session list."
+        return
+    if arrived:
+        move["destination"] = arrived[0]
+    if not arrived or not stable_bays(move, current):
+        state["bay_move"] = move
+        return
+    return before, left[0] + 1, arrived[0] + 1
+
+
+def apply_wifi_move(before, old, new):
+    # The Wi-Fi bus serializes sensor packets, scans and payment requests.
+    with entry_lock:
+        conn = get_conn()
+        message = "Bay movement needs review. Check the physical bays and session list."
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                rows = conn.execute("""SELECT session_id, vehicle_id, bay_number, session_status
+                    FROM parking_sessions WHERE session_status IN
+                    ('ACTIVE','PAYMENT_PENDING','EXIT_AUTHORIZED')""").fetchall()
+                expected = {i+1 for i, occupied in enumerate(before) if occupied}
+                if (all(r[3] == "ACTIVE" for r in rows) and len(rows) == len(expected)
+                        and {r[2] for r in rows} == expected):
+                    sid, vehicle, _, _ = next(r for r in rows if r[2] == old)
+                    conn.execute("""UPDATE parking_sessions SET bay_number=?
+                        WHERE session_id=? AND bay_number=? AND session_status='ACTIVE'""",
+                        (new, sid, old))
+                    message = f"{vehicle} moved from Bay {old} to Bay {new} (sensor inference)."
+        except sqlite3.Error:
+            message = "Bay move failed. Check database and session list."
+        finally:
+            conn.close()
+        with lock:
+            state["last_event"] = message
+
+
 def parse_serial_line(raw: str):
     line = raw.strip()
     if not line:
@@ -1738,6 +1810,9 @@ def parse_serial_line(raw: str):
 
     with lock:
         was_synced = state["hw_synced"]
+        previous = state["bays"]
+        was_idle = was_synced and not any((state["ir1"], state["ir2"], state["gate_in"], state["gate_out"]))
+        movement = None
         prev_ir1 = state["prev_ir1"]
         prev_ir2 = state["prev_ir2"]
 
@@ -1784,12 +1859,20 @@ def parse_serial_line(raw: str):
         pe = state["pending_entry"]
         if USE_WIFI:
             wifi_bridge.observe(state)
-        if pe is not None and (not USE_WIFI or pe.get("gate_cmd_accepted")) and not pe.get("assigning") and not pe.get("ambiguous"):
+            movement = wifi_move(previous, new_bays, was_idle and not any((
+                ir1, ir2, gin, gout, pe, state["pending_exit"], state["exit_authorized"])))
+        if (pe is not None and not pe.get("assigning") and not pe.get("ambiguous")
+                and (not USE_WIFI or (pe.get("gate_cmd_accepted") and not recovery_allowed(pe)))):
             newly_occ = [
                 i + 1 for i in range(4)
                 if pe["baseline_bays"][i] == 0 and new_bays[i] == 1
             ]
-            if len(newly_occ) == 1:
+            if USE_WIFI and any(a and not b for a, b in zip(pe["baseline_bays"], new_bays)):
+                pe["ambiguous"] = True
+                state["last_event"] = "Another bay cleared during entry. Verify the vehicle before recovery."
+            elif USE_WIFI and not stable_bays(pe, new_bays):
+                pass
+            elif len(newly_occ) == 1:
                 pe["assigning"] = True
                 pending_assign = (pe["session_id"], pe["vehicle_id"], newly_occ[0])
             elif len(newly_occ) > 1:
@@ -1815,6 +1898,8 @@ def parse_serial_line(raw: str):
                         f"WARNING: {ea['vehicle_id']} cleared IR2 but has no assigned bay. Complete manually."
                     )
 
+    if movement:
+        apply_wifi_move(*movement)
     if trigger_ir1:
         on_ir1_vehicle_detected()
     if trigger_ir2:
@@ -2612,13 +2697,17 @@ HTML = """
         <h3>Hardware Entry In Progress <span class="pe-flags">{% if state.pending_entry.ambiguous %}(MANUAL RECONCILIATION REQUIRED) {% endif %}{% if state.pending_entry_timed_out %}(TIMED OUT){% endif %}</span></h3>
         <p class="action-text"><b class="pe-vehicle">{{ state.pending_entry.vehicle_id }}</b> authorized (<span class="pe-elapsed">{{ state.pending_entry_elapsed_sec }}</span> s waiting) | Gate ACK: <b class="pe-ack">{{ state.pending_entry.ack_status }}</b></p>
         <div class="action-forms">
+          {% if state.pending_entry.recovery %}
           <form method="post" action="/assign_pending_bay">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="session_id" value="{{ state.pending_entry.session_id }}">
-            <label>Manual Bay</label>
+            <label>{{ "Recovery · occupied bay" if state.pending_entry.automatic else "Manual Bay" }}</label>
             <select name="bay"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select>
             <button class="btn btn-success" type="submit">Assign Bay</button>
           </form>
+          {% else %}
+          <p class="action-text">Automatic detection · Park in one free bay and wait for three consistent readings.</p>
+          {% endif %}
           <form method="post" action="/cancel_pending_entry">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="session_id" value="{{ state.pending_entry.session_id }}">
@@ -2981,7 +3070,8 @@ HTML = """
       const cls = (pe.ambiguous || timedOut) ? "card alert-red" : "card alert-green";
       const flags = (pe.ambiguous ? "(MANUAL RECONCILIATION REQUIRED) " : "") + (timedOut ? "(TIMED OUT)" : "");
       const cur = slot.querySelector("section[data-session-id]");
-      if (cur && cur.dataset.sessionId === String(pe.session_id)) {
+      if (cur && cur.dataset.sessionId === String(pe.session_id)
+          && Boolean(cur.querySelector('select[name="bay"]')) === Boolean(pe.recovery)) {
         cur.className = cls; cur.querySelector(".pe-flags").textContent = flags; cur.querySelector(".pe-vehicle").textContent = pe.vehicle_id || "";
         cur.querySelector(".pe-elapsed").textContent = String(sec || 0); cur.querySelector(".pe-ack").textContent = pe.ack_status || ""; return;
       }
@@ -2989,7 +3079,8 @@ HTML = """
         '<h3>Hardware Entry In Progress <span class="pe-flags">' + esc(flags) + '</span></h3>' +
         '<p class="action-text"><b class="pe-vehicle">' + esc(pe.vehicle_id) + '</b> authorized (<span class="pe-elapsed">' + esc(sec || 0) + '</span> s waiting) | Gate ACK: <b class="pe-ack">' + esc(pe.ack_status) + '</b></p>' +
         '<div class="action-forms">' +
-        '<form method="post" action="/assign_pending_bay">' + hInput("csrf_token", CSRF_TOKEN) + hInput("session_id", pe.session_id) + '<label>Manual Bay</label><select name="bay">' + bayOpts + '</select><button class="btn btn-success" type="submit">Assign Bay</button></form>' +
+        (pe.recovery ? '<form method="post" action="/assign_pending_bay">' + hInput("csrf_token", CSRF_TOKEN) + hInput("session_id", pe.session_id) + '<label>' + (pe.automatic ? 'Recovery · occupied bay' : 'Manual Bay') + '</label><select name="bay">' + bayOpts + '</select><button class="btn btn-success" type="submit">Assign Bay</button></form>' :
+        '<p class="action-text">Automatic detection · Park in one free bay and wait for three consistent readings.</p>') +
         '<form method="post" action="/cancel_pending_entry">' + hInput("csrf_token", CSRF_TOKEN) + hInput("session_id", pe.session_id) + '<button class="btn btn-danger" type="submit">Cancel Pending Entry</button></form>' +
         '</div></section>';
     }
@@ -7036,6 +7127,9 @@ def build_admin_state_snapshot():
     with lock:
         bays = list(state["bays"])
         pe_copy = dict(state["pending_entry"]) if state["pending_entry"] else None
+        if pe_copy:
+            pe_copy["recovery"] = bool(recovery_allowed(pe_copy))
+            pe_copy["automatic"] = USE_WIFI
         elapsed = int(max(0.0, time.monotonic() - pe_copy["created_ts"])) if pe_copy else 0
         return {
             "bays": bays,
@@ -7322,6 +7416,8 @@ def assign_pending_bay():
         pe = dict(state["pending_entry"]) if state["pending_entry"] else None
     if not pe or pe["session_id"] != sid:
         return admin_action_response(False, "No matching pending entry.")
+    if not recovery_allowed(pe):
+        return admin_action_response(False, "Automatic detection in progress. Wait for a stable bay.")
     ok = assign_bay_to_pending_entry(sid, pe["vehicle_id"], bay_num, source="Flask Manual")
     return admin_action_response(ok, "Bay assigned." if ok else "Bay assignment rejected: check bay availability and hardware state.")
 
