@@ -14,11 +14,17 @@ class HardwareTests(unittest.TestCase):
         for ctx in (patch.object(p, "ser", self.device),
                     patch.dict(p.state, hw_synced=False, last_sensor_at=None,
                                pending_entry=None, exit_authorized=None, prev_ir1=None, prev_ir2=None),
-                    patch.multiple(p, USE_SERIAL=True, IR_ACTIVE_LEVEL=1, ENABLE_DIRECT_BLYNK=False,
+                    patch.multiple(p, USE_SERIAL=True, IR_ACTIVE_LEVEL=1,
                                    SERIAL_PORT="COM4", BAUD_RATE=115200, DB_FILE="unused"),
-                    patch.object(p, "sync_all_to_blynk")):
+                    patch.object(p, "refresh_ai_async")):
             ctx.start()
             self.addCleanup(ctx.stop)
+
+    def test_legacy_button_cannot_confirm_payment(self):
+        p.parse_serial_line("S:0,1,1,0,0,0")
+        with patch.object(p, "complete_payment") as pay:
+            p.parse_serial_line("PAY:BTN")
+            pay.assert_not_called()
 
     def test_config(self):
         w.configure_device('["COM9",9600,0]')
