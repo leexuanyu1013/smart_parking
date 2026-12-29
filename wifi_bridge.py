@@ -57,12 +57,49 @@ def cancel(record):
         record["ack_status"] = "Stopped - verify vehicle and reconcile"
 
 
+ENTRY_FEEDBACK_SECONDS = 10
+
+
+def observe_entry(state, record, lost):
+    """Only the original command can qualify. Feedback never extends permission to send."""
+    if lost:
+        record.update(gate_cmd_accepted=False, ambiguous=True, candidate=None)
+        record.pop("feedback_until", None)
+        cancel(record)
+        record["ack_status"] = "Sensor link interrupted · verify entry"
+        return
+    if record.get("gate_cmd_accepted") or "feedback_until" not in record:
+        return
+    now = time.monotonic()
+    if now >= record["feedback_until"] or record.get("ambiguous"):
+        record.pop("feedback_until")
+        cancel(record)
+        record["ack_status"] = "Opening unconfirmed · verify entry"
+    elif state["gate_in"] and record.get("wifi_tries"):
+        record.update(gate_cmd_accepted=True, ack_status="Controller reports open")
+        record.pop("wifi_until", None)
+        record.pop("feedback_until")
+    elif not record.get("wifi_tries") and (
+            not state["ir1"] or state["gate_in"] or state["bays"] != record["baseline_bays"]
+            or now >= record.get("wifi_until", 0)):
+        record.pop("feedback_until")
+        cancel(record)
+        record["ack_status"] = "No approval sent · verify entry"
+    elif (not state["ir1"] or state["bays"] != record["baseline_bays"]
+          or now >= record.get("wifi_until", 0) or record.get("wifi_tries", 0) >= 3):
+        record.pop("wifi_until", None)
+        record["ack_status"] = "Waiting for opening feedback · no further commands"
+
+
 def observe(state, lost=False):
     """Called under the parking state lock, before bay assignment or exit completion."""
     for field, ir, gate in (("pending_entry", "ir1", "gate_in"),
                             ("exit_authorized", "ir2", "gate_out")):
         record = state[field]
         if not record:
+            continue
+        if field == "pending_entry":
+            observe_entry(state, record, lost)
             continue
         if lost:
             record["gate_cmd_accepted"] = False
