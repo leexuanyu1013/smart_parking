@@ -353,3 +353,7 @@ After an entry approval is sent, the server counts consecutive bay reports indep
 For a bench check, keep the gate path clear. With IR1 still detected, scan CAR002, verify the controller reports open and occupy Bay 2. Expect one ACTIVE row with Bay 2, PARKED on the HUD while IR1 remains detected, and no new scan until the beam clears and triggers again. Gate closure is not a prerequisite. Verify the actual gate separately.
 
 Without timely opening feedback, after a new IR1 cycle during a pending entry, or after a telemetry interruption, verify the vehicle and use Phase 7A.10 Manage entry. A sensor cannot identify a vehicle by itself. The 60-second entry timeout and recovery protections remain. Updating does not automatically resolve previously stuck records.
+
+## Phase 7D · Two gate LCDs
+
+The Wi-Fi server sends a separate signed display status with each sensor response. Use the matching ESP32 sketch and the STM32/Nios source update supplied with this phase. See [Phase 7D wiring, protocol and bench checks](PHASE7D.md). The physical displays never show a driver PIN or QR prompt. The LCD code does not change payment rules or grant gate authorization.
