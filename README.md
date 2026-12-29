@@ -343,3 +343,13 @@ In hardware mode, check the actual vehicle before changing its bay. Only fresh, 
 On startup each database gets an admin_recovery_log table and session index. It records successful corrections, assignments, cancellations, resets, PIN issuance/replacement, manual completions and exit resend requests. No PIN digits are recorded. The shared admin login does not distinguish individual operators. Back up each database before upgrading. No firmware or model changes are required.
 
 Test using a disposable simulation session. Correct to an empty bay, scan an exit with a fee, reset checkout, then cancel with a reason. Verify the cancelled row remains and the other sessions stay unchanged. On hardware, separately verify that cancelling an erroneous test record does not change the occupied sensor or move either gate.
+
+## Phase 7A.9 · Wi-Fi entry feedback (built on Phase 7A.10)
+
+Scan once after a fresh IR1 detection. A successful scan consumes the request. The panel keeps the real IR1 reading visible and warns if the beam stays blocked. The next car needs a clear beam followed by a fresh detection.
+
+After an entry approval is sent, the server counts consecutive bay reports independently of gate feedback. A single newly occupied bay with three matching reports is a candidate. The dashboard hides the waiting entrance car while showing that unverified bay. A controller-open report can confirm the same entry within 10 seconds of authorization, even if IR1 has cleared or the original four-second command window ended. The command still has at most three sends within four seconds. Once the bay layout changes or IR1 clears, the server stops retries. The controller bit is not an independent physical position sensor.
+
+For a bench check, keep the gate path clear. With IR1 still detected, scan CAR002, verify the controller reports open and occupy Bay 2. Expect one ACTIVE row with Bay 2, PARKED on the HUD while IR1 remains detected, and no new scan until the beam clears and triggers again. Gate closure is not a prerequisite. Verify the actual gate separately.
+
+Without timely opening feedback, after a new IR1 cycle during a pending entry, or after a telemetry interruption, verify the vehicle and use Phase 7A.10 Manage entry. A sensor cannot identify a vehicle by itself. The 60-second entry timeout and recovery protections remain. Updating does not automatically resolve previously stuck records.
