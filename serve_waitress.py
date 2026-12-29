@@ -63,7 +63,6 @@ def configure_device(raw):
     parking_system.BAUD_RATE = speed
     parking_system.IR_ACTIVE_LEVEL = level
     parking_system.USE_SERIAL = True
-    parking_system.ENABLE_DIRECT_BLYNK = False
     parking_system.DB_FILE = os.path.join(parking_system.BASE_DIR, "parking_hardware.db")
     parking_system.state["hw_synced"] = False
 
