@@ -1,4 +1,5 @@
 import math
+import wifi_bridge
 import os
 import hmac
 import secrets
@@ -16,6 +17,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "parking.db")
 MODEL_FILE = os.path.join(BASE_DIR, "parking_model.pkl")
 
+USE_WIFI = False
 USE_SERIAL = False          # Keep False for software simulation; True when ESP32 is connected
 SERIAL_PORT = "COM4"        # Verify in Windows Device Manager -> Ports (COM & LPT)
 BAUD_RATE = 115200
@@ -992,11 +994,13 @@ def refresh_ai_async(log_pred=False, wait=False, wait_timeout=2.0):
 def serial_status():
     if not USE_SERIAL:
         return "Simulation"
-    if not ser or not ser.is_open:
+    if not USE_WIFI and (not ser or not ser.is_open):
         return "Disconnected"
     last = state["last_sensor_at"]
     if last is None:
         return "Waiting"
+    if USE_WIFI and time.monotonic() - last > 15:
+        return "Disconnected"
     if not state["hw_synced"] or time.monotonic() - last > 5:
         return "Stale"
     return "Synced"
@@ -1004,6 +1008,8 @@ def serial_status():
 
 def invalidate_sensors():
     with lock:
+        if USE_WIFI:
+            wifi_bridge.observe(state, lost=True)
         state.update(hw_synced=False, prev_ir1=None, prev_ir2=None,
                      entry_scan_requested=False, exit_scan_requested=False)
 
@@ -1018,6 +1024,8 @@ def guard_hardware():
 
 
 def send_to_esp32(line: str):
+    if USE_WIFI:
+        return  # Authorization travels only in authenticated /esp responses.
     msg = line.strip()
     if not msg:
         return
@@ -1210,6 +1218,8 @@ def handle_hardware_entry_scan(vehicle_id: str) -> bool:
             state["last_event"] = (
                 f"{vehicle_id} authorized at entrance. Waiting for exactly 1 bay to become occupied."
             )
+            if USE_WIFI:
+                wifi_bridge.arm(state["pending_entry"])
             authorized = True
 
     if authorized:
@@ -1360,6 +1370,8 @@ def _authorize_gate(sid, vid, bay, free=False):
         "ack_status": "SIM" if not USE_SERIAL else "WAITING_ACK",
         "missing_bay_warned": False,
     }
+    if USE_WIFI:
+        wifi_bridge.arm(state["exit_authorized"])
     if not USE_SERIAL:
         state["gate_out"] = 1
 
@@ -1463,6 +1475,7 @@ def prepare_exit(vehicle_id: str) -> bool:
                 state["last_event"] = f"{vehicle_id} parked for {duration_label(seconds)}. Free exit authorized. Waiting for clearance."
             else:
                 state["pending_exit"] = {
+                    "wifi_present": USE_WIFI,
                     "session_id": row["session_id"],
                     "vehicle_id": vehicle_id,
                     "bay": row["bay_number"],
@@ -1495,6 +1508,8 @@ def complete_payment(source="Flask Admin", expected_session_id=None, *, driver_v
             if not pe:
                 return False
             if expected_session_id is not None and pe["session_id"] != expected_session_id:
+                return False
+            if USE_WIFI and (not pe.get("wifi_present") or not state["ir2"] or state["gate_out"]):
                 return False
             state["payment_in_progress"] = True
 
@@ -1557,6 +1572,12 @@ def resend_exit_command(expected_session_id=None) -> bool:
             return False
         if expected_session_id is not None and ea["session_id"] != expected_session_id:
             return False
+        if USE_WIFI:
+            if not state["exit_scan_requested"] or not state["ir2"] or state["gate_out"] or ea.get("ir2_cleared"):
+                return False
+            wifi_bridge.arm(ea)
+            state["last_event"] = "Admin requested another exit approval. Verify the vehicle."
+            return True
         vid = ea["vehicle_id"]
         ea["gate_cmd_accepted"] = not USE_SERIAL
         ea["ack_status"] = "SIM" if not USE_SERIAL else "WAITING_ACK"
@@ -1761,7 +1782,9 @@ def parse_serial_line(raw: str):
                 need_sync = True
 
         pe = state["pending_entry"]
-        if pe is not None and not pe.get("assigning") and not pe.get("ambiguous"):
+        if USE_WIFI:
+            wifi_bridge.observe(state)
+        if pe is not None and (not USE_WIFI or pe.get("gate_cmd_accepted")) and not pe.get("assigning") and not pe.get("ambiguous"):
             newly_occ = [
                 i + 1 for i in range(4)
                 if pe["baseline_bays"][i] == 0 and new_bays[i] == 1
@@ -1778,7 +1801,7 @@ def parse_serial_line(raw: str):
                 pe["baseline_bays"] = list(new_bays)
 
         ea = state["exit_authorized"]
-        if ea is not None and not state["exit_in_progress"]:
+        if ea is not None and (not USE_WIFI or ea.get("gate_cmd_accepted")) and not state["exit_in_progress"]:
             if ir2_falling:
                 ea["ir2_cleared"] = True
             if ea["ir2_cleared"]:
@@ -2393,6 +2416,7 @@ HTML = """
         </div>
       </div>
       <div class="top-actions">
+        {% if wifi %}<a class="btn-nav" href="/scan">Gate Camera</a>{% endif %}
         <a class="btn-nav" href="/">Driver Portal</a>
         <form method="post" action="/admin/logout">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -2410,7 +2434,7 @@ HTML = """
         {% set _r = (state.ai_risk or '')|upper %}
         <span id="risk-pill" class="pill {{ 'pill-risk-high' if ('HIGH' in _r or 'FULL' in _r) else ('pill-risk-med' if ('MED' in _r or 'MOD' in _r) else ('pill-risk-low' if 'LOW' in _r else '')) }}"><span class="pill-dot"></span>AI: {{ state.ai_risk }}</span>
         <span id="mode-pill" class="pill pill-gold">New entries · {{ "DEMO (10s = 1hr)" if demo else "REAL TIME" }}</span>
-        <span id="serial-pill" class="pill">Serial: {{ state.serial_status if use_serial else "SIM" }}</span>
+        <span id="serial-pill" class="pill">{{ "Wi-Fi" if wifi else "Serial" }}: {{ state.serial_status if use_serial else "SIM" }}</span>
       </div>
     </section>
 
@@ -2432,7 +2456,7 @@ HTML = """
         <div id="seq-1" class="seq-step {{ 'is-done' if (state.pending_exit or state.exit_authorized) else ('is-active' if (state.ir2 or state.exit_scan_requested) else '') }}"><b>1. Car Stops at IR2</b><span id="seq-1-note">{{ 'ACTIVE' if (state.ir2 or state.exit_scan_requested or state.pending_exit or state.exit_authorized) else 'WAITING FOR VEHICLE' }}</span></div>
         <div id="seq-2" class="seq-step {{ 'is-done' if state.exit_authorized else ('is-active' if state.pending_exit else '') }}"><b>2. Prompt Fee</b><span id="seq-fee">{{ ('PROMPT: RM ' + '%.2f'|format(state.pending_exit.fee)) if state.pending_exit else (('RM 0.00' if state.exit_authorized.free else 'PAYMENT CONFIRMED') if state.exit_authorized else 'WAITING FOR EXIT SCAN') }}</span></div>
         <div id="seq-3" class="seq-step {{ 'is-done' if state.exit_authorized else ('is-pay' if state.pending_exit else '') }}"><b>3. Pay if due</b><span id="seq-3-note">{{ ('FREE' if state.exit_authorized.free else 'PAID') if state.exit_authorized else ('PENDING' if state.pending_exit else 'AWAITING PAYMENT') }}</span></div>
-        <div id="seq-4" class="seq-step {{ ('is-done' if state.exit_authorized.get('ir2_cleared') else 'is-active') if state.exit_authorized else '' }}"><b>4. Gate Opens</b><span id="seq-4-note">{{ 'EXIT CLEARED' if (state.exit_authorized and state.exit_authorized.get('ir2_cleared')) else ('GATE RELEASED' if state.exit_authorized else 'LOCKED') }}</span></div>
+        <div id="seq-4" class="seq-step {{ ('is-done' if state.exit_authorized.get('ir2_cleared') else 'is-active') if state.exit_authorized else '' }}"><b>4. Gate Opens</b><span id="seq-4-note">{{ 'EXIT CLEARED' if (state.exit_authorized and state.exit_authorized.get('ir2_cleared')) else (('GATE RELEASED' if state.gate_out else 'WAITING FOR GATE') if state.exit_authorized else 'LOCKED') }}</span></div>
         </div>
       </div>
       <div class="facility-map-scroll" aria-label="Horizontal parking facility map">
@@ -2492,7 +2516,7 @@ HTML = """
               <div class="road-gate-state">ENTRY <b id="entry-kiosk-val">{{ 'GO' if state.gate_in else ('SCAN' if state.entry_scan_requested else 'HOLD') }}</b><span id="entry-kiosk-sub">{{ state.pending_entry.vehicle_id if state.pending_entry else ('IR1 ACTIVE' if state.ir1 else 'STANDBY') }}</span></div>
             </div>
 
-            <div id="drive-strip" class="drive-strip road-flow-strip {{ 'is-exit' if state.pending_exit else ('is-go' if (state.gate_in or state.gate_out or state.exit_authorized) else '') }}">
+            <div id="drive-strip" class="drive-strip road-flow-strip {{ 'is-exit' if state.pending_exit else ('is-go' if (state.gate_in or state.gate_out or (not wifi and state.exit_authorized)) else '') }}">
               <span class="road-flow-arrow" aria-hidden="true">&#8250;&#8250;&#8250;</span>
               <span id="drive-msg">{% if state.pending_exit %}STOP AT EXIT KIOSK - PAY FIRST{% elif state.exit_authorized %}EXIT RELEASED - DRIVE OUT{% elif state.gate_in %}ENTRY GATE OPEN - PROCEED{% else %}ONE-WAY TRAFFIC CORRIDOR{% endif %}</span>
               <span class="road-flow-arrow" aria-hidden="true">&#8250;&#8250;&#8250;</span>
@@ -2501,11 +2525,11 @@ HTML = """
             <div class="road-stop-label">STOP &amp; PAY</div>
             <div class="road-ir-label ir2-label">IR2</div>
             <div class="road-anpr anpr-exit">ANPR CAM #2</div>
-            <div id="exit-lane" class="lane-panel road-gate-unit exit-gate-unit {{ 'is-stopped' if state.pending_exit else ('' if (state.gate_out or state.exit_authorized) else 'is-idle') }}">
+            <div id="exit-lane" class="lane-panel road-gate-unit exit-gate-unit {{ 'is-stopped' if state.pending_exit else ('' if (state.gate_out or (not wifi and state.exit_authorized)) else 'is-idle') }}">
               <div class="road-gate-caption">EXIT GATE</div>
-              <span id="exit-gate-badge" class="lane-badge {{ 'on' if (state.gate_out or state.exit_authorized) else ('stop' if state.pending_exit else '') }}">{{ 'OPEN' if (state.gate_out or state.exit_authorized) else ('LOCKED' if state.pending_exit else 'CLOSED') }}</span>
+              <span id="exit-gate-badge" class="lane-badge {{ 'on' if (state.gate_out or (not wifi and state.exit_authorized)) else ('stop' if state.pending_exit else '') }}">{{ 'OPEN' if (state.gate_out or (not wifi and state.exit_authorized)) else ('LOCKED' if state.pending_exit else 'CLOSED') }}</span>
               <span class="road-gate-post" aria-hidden="true"></span>
-              <div id="exit-barrier" class="barrier-bar {{ 'is-open' if (state.gate_out or state.exit_authorized) else ('is-locked' if state.pending_exit else '') }}" aria-label="Exit barrier"></div>
+              <div id="exit-barrier" class="barrier-bar {{ 'is-open' if (state.gate_out or (not wifi and state.exit_authorized)) else ('is-locked' if state.pending_exit else '') }}" aria-label="Exit barrier"></div>
               <div id="exit-beam" class="ir-beam {{ 'on' if (state.ir2 or state.pending_exit) else '' }}" title="IR2 Exit Beam"></div>
             </div>
           </div>
@@ -2552,7 +2576,7 @@ HTML = """
           <div class="hud-row"><span>Position</span><b id="hud-pos">{{ 'EXIT KIOSK (IR2)' if state.pending_exit else ('EXIT RELEASE' if state.exit_authorized else ('ENTRY GATE (IR1)' if state.pending_entry else 'IDLE DECK')) }}</b></div>
           <div class="hud-row"><span>Motion</span><b id="hud-mot">{{ 'STOPPED (PAY)' if state.pending_exit else ('DEPARTING' if state.exit_authorized else ('WAITING SCAN' if state.pending_entry else 'IDLE')) }}</b></div>
           <div class="hud-row"><span>Fee Due</span><b id="hud-fee">{{ ('RM ' + '%.2f'|format(state.pending_exit.fee)) if (state.pending_exit and state.pending_exit.fee is not none) else ('UNPAID' if state.pending_exit else (('FREE' if state.exit_authorized.free else 'PAID') if state.exit_authorized else '-')) }}</b></div>
-          <div class="hud-row"><span>Gate State</span><b id="hud-gate">{{ 'LOCKED' if state.pending_exit else ('OPEN' if (state.exit_authorized or state.gate_out or state.gate_in) else 'CLOSED') }}</b></div>
+          <div class="hud-row"><span>Gate State</span><b id="hud-gate">{{ 'LOCKED' if state.pending_exit else ('OPEN' if ((not wifi and state.exit_authorized) or state.gate_out or state.gate_in) else 'CLOSED') }}</b></div>
           <div class="hud-row"><span>Sensors</span><b id="hud-sens">{{ ('IR1:' + ('ON' if state.ir1 else 'OFF') + ' / IR2:' + ('ON' if state.ir2 else 'OFF')) }}</b></div>
           <div class="hud-row"><span>Deck Load</span><b id="hud-occ">{{ (4 - state.free_slots) ~ ' / 4 OCC' }}</b></div>
         </div>
@@ -2853,7 +2877,7 @@ HTML = """
     function updateDeckHUD(st) {
       const pe = st.pending_entry, px = st.pending_exit, ea = st.exit_authorized;
       const inOpen = Boolean(st.gate_in), inWait = !inOpen && Boolean(st.ir1 || st.entry_scan_requested || pe);
-      const outOpen = Boolean(st.gate_out || ea), outStop = !outOpen && Boolean(px || st.exit_scan_requested || st.ir2);
+      const outOpen = Boolean(st.gate_out || (!{{ "true" if wifi else "false" }} && ea)), outStop = !outOpen && Boolean(px || st.exit_scan_requested || st.ir2);
       const setCls = (id, c) => { const el = document.getElementById(id); if (el) el.className = c; };
       const setTxt = (id, t) => { const el = document.getElementById(id); if (el) el.textContent = t; };
       setCls("entry-lane", "lane-panel " + (inOpen ? "" : (inWait ? "is-stopped" : "is-idle")));
@@ -2874,7 +2898,7 @@ HTML = """
       setTxt("exit-kiosk-val", (px && px.fee !== null && px.fee !== undefined) ? ("RM " + fmt(px.fee, 2)) : (px ? "UNPAID" : (ea ? settlement : "READY")));
       setTxt("exit-kiosk-sub", px ? ((px.vehicle_id || "") + " - UNPAID") : (ea ? ((ea.vehicle_id || "") + " - " + settlement) : "CHECK FEE AT EXIT"));
       setCls("drive-strip", "drive-strip road-flow-strip " + (px ? "is-exit" : ((inOpen || outOpen) ? "is-go" : "")));
-      setTxt("drive-msg", px ? "STOP AT EXIT KIOSK - PAY FIRST" : (ea ? "EXIT RELEASED - DRIVE OUT" : (inOpen ? "ENTRY GATE OPEN - PROCEED" : ((st.ir2 || st.exit_scan_requested) ? "VEHICLE APPROACHING EXIT - SCAN QR" : "ONE-WAY TRAFFIC CORRIDOR"))));
+      setTxt("drive-msg", px ? "STOP AT EXIT KIOSK - PAY FIRST" : (ea ? (outOpen ? "EXIT RELEASED - DRIVE OUT" : "WAIT FOR EXIT GATE") : (inOpen ? "ENTRY GATE OPEN - PROCEED" : ((st.ir2 || st.exit_scan_requested) ? "VEHICLE APPROACHING EXIT - SCAN QR" : "ONE-WAY TRAFFIC CORRIDOR"))));
       const s1 = document.getElementById("seq-1"), s2 = document.getElementById("seq-2"), s3 = document.getElementById("seq-3"), s4 = document.getElementById("seq-4");
       if (s1 && s2 && s3 && s4) {
         s1.className = "seq-step" + ((px || ea) ? " is-done" : ((st.ir2 || st.exit_scan_requested) ? " is-active" : ""));
@@ -2888,7 +2912,7 @@ HTML = """
         if (feeSpan) feeSpan.textContent = px ? ("PROMPT: RM " + fmt(px.fee, 2)) : (ea ? (ea.free ? "RM 0.00" : "PAYMENT CONFIRMED") : "WAITING FOR EXIT SCAN");
         if (seq1Note) seq1Note.textContent = (st.ir2 || st.exit_scan_requested || px || ea) ? "ACTIVE" : "WAITING FOR VEHICLE";
         if (seq3Note) seq3Note.textContent = ea ? settlement : (px ? "PENDING" : "AWAITING PAYMENT");
-        if (seq4Note) seq4Note.textContent = ea ? (ea.ir2_cleared ? "EXIT CLEARED" : "GATE RELEASED") : "LOCKED";
+        if (seq4Note) seq4Note.textContent = ea ? (ea.ir2_cleared ? "EXIT CLEARED" : (outOpen ? "GATE RELEASED" : "WAITING FOR GATE")) : "LOCKED";
       }
       const setHud = (id, t, c) => { const el = document.getElementById(id); if (el) { el.textContent = t; el.className = c || ""; } };
       setHud("hud-veh", px ? (px.vehicle_id || "-") : (ea ? (ea.vehicle_id || "-") : (pe ? (pe.vehicle_id || "-") : "STANDBY")), "");
@@ -3481,7 +3505,7 @@ HTML = """
       flashText(document.getElementById("last-event"), st.last_event || "");
       setPill(document.getElementById("risk-pill"), riskCls(st.ai_risk), "AI: " + (st.ai_risk || "-"));
       document.getElementById("mode-pill").textContent = "New entries · " + (data.demo ? "DEMO (10s = 1hr)" : "REAL TIME");
-      document.getElementById("serial-pill").textContent = "Serial: " + (useSerial ? st.serial_status : "SIM");
+      document.getElementById("serial-pill").textContent = (data.wifi ? "Wi-Fi: " : "Serial: ") + (useSerial ? st.serial_status : "SIM");
       document.getElementById("warn-hw-sync").classList.toggle("hidden", !(useSerial && !st.hw_synced));
       document.getElementById("warn-hw-mismatch").classList.toggle("hidden", !st.hw_free_mismatch);
       if (st.hw_free_mismatch) {
@@ -6526,6 +6550,8 @@ def index():
 
 @app.route("/scan", methods=["GET"])
 def driver_scan_page():
+    if USE_WIFI and not admin_session_valid():
+        return redirect(url_for("admin_login"))
     return render_cached_template("scan_page", SCAN_HTML, csrf_token=csrf_token_value())
 
 @app.route("/my-parking", methods=["GET"])
@@ -6730,6 +6756,7 @@ def api_vehicle_session(vehicle_id):
     return response
 
 @app.route("/api/payment/<vehicle_id>", methods=["POST"])
+@wifi_bridge.serialized
 def api_driver_payment(vehicle_id):
     """Confirm the simulated checkout payment from the Driver Portal."""
     vehicle_id = vehicle_id.strip().upper()
@@ -7120,6 +7147,7 @@ def build_admin_payload():
         "ai_rows": [dict(r) for r in get_recent_ai_predictions(8)],
         "demo": demo_billing_enabled(),
         "use_serial": USE_SERIAL,
+        "wifi": USE_WIFI,
         "server_now_ms": int(time.time() * 1000),
     }
 
@@ -7145,13 +7173,14 @@ def admin_dashboard():
         ai_metrics=metrics,
         demo=demo_billing_enabled(),
         hourly_rate=RATE_PER_HOUR,
-        use_serial=USE_SERIAL,
+        use_serial=USE_SERIAL, wifi=USE_WIFI,
         server_now_ms=int(time.time() * 1000),
         csrf_token=csrf_token_value(),
         lambo_svg=LAMBO_SVG_HTML,
     )
 
 @app.route("/scan/<gate>", methods=["POST"])
+@wifi_bridge.serialized
 def scan_vehicle(gate):
     gate = gate.strip().lower()
     if gate not in ("entry", "exit"):
@@ -7172,10 +7201,19 @@ def scan_vehicle(gate):
             )
         if not scan_ready:
             return ("No vehicle is currently detected at this gate.", 409)
-        if not session.get("is_admin"):
+        if not (admin_session_valid() if USE_WIFI else session.get("is_admin")):
             return "Hardware scanning requires admin login.", 403
         if serial_status() != "Synced":
             return "Waiting for fresh hardware readings.", 503
+
+    if USE_WIFI:
+        with lock:
+            if state["gate_in" if gate == "entry" else "gate_out"]:
+                return "Gate already open.", 409
+            checkout = state["pending_exit"]
+            if gate == "exit" and checkout and checkout["vehicle_id"] == vehicle_id:
+                checkout["wifi_present"] = True
+                return "Vehicle verified again. Continue checkout.", 200
 
     if gate == "entry":
         if not handle_hardware_entry_scan(vehicle_id):
@@ -7233,6 +7271,7 @@ def sim_exit():
 
 @app.route("/confirm_pay", methods=["POST"])
 @admin_required
+@wifi_bridge.serialized
 def confirm_pay():
     sid = parse_optional_int(request.form.get("session_id"))
     if sid is None:
@@ -7253,6 +7292,7 @@ def sim_exit_clear():
 
 @app.route("/manual_complete_exit", methods=["POST"])
 @admin_required
+@wifi_bridge.serialized
 def manual_complete_exit():
     sid = parse_optional_int(request.form.get("session_id"))
     if sid is None:
@@ -7270,6 +7310,7 @@ def manual_complete_exit():
 
 @app.route("/assign_pending_bay", methods=["POST"])
 @admin_required
+@wifi_bridge.serialized
 def assign_pending_bay():
     sid = parse_optional_int(request.form.get("session_id"))
     if sid is None:
@@ -7295,6 +7336,7 @@ def cancel_pending_entry_route():
 
 @app.route("/resend_exit_cmd", methods=["POST"])
 @admin_required
+@wifi_bridge.serialized
 def resend_exit_cmd_route():
     sid = parse_optional_int(request.form.get("session_id"))
     if sid is None:
@@ -7368,7 +7410,7 @@ def start_runtime():
         restore_runtime_state()
         print(f"[STARTUP] Runtime state restored in {time.perf_counter() - step_started:.2f}s")
 
-        if USE_SERIAL:
+        if USE_SERIAL and not USE_WIFI:
             import serial
             step_started = time.perf_counter()
             ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=0.1, write_timeout=1)
