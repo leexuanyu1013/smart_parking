@@ -175,6 +175,9 @@ def device_app(p, key):
             p.parse_serial_line(raw.decode("ascii"))
             with p.lock:
                 reply = approvals(p.state) if p.serial_status() == "Synced" else ""
+                frame = p.lcd_frame() if p.serial_status() == "Synced" else "L:E"
             return Response(reply, mimetype="text/plain", headers={
+                "X-LCD": frame,
+                "X-LCD-Signature": sign(b"lcd:" + prefix + frame.encode()),
                 "X-Signature": sign(b"reply:" + prefix + reply.encode()), "Cache-Control": "no-store"})
     return api
