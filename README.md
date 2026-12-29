@@ -2,7 +2,7 @@
 
 A four-bay parking demonstrator that tracks vehicles from entry to exit and forecasts occupancy 30 minutes ahead. A Windows laptop runs the parking server. A phone camera reads vehicle QR codes to simulate automatic number plate recognition (ANPR). Drivers can check a private parking pass and confirm a simulated payment.
 
-**Software milestone · Phase 6D.4** covers the application at `ddc3ad6`. Phase 7C adds an optional local hardware mode. Physical ESP32 integration and forecasting accuracy at the target parking site still need validation.
+**Software milestone · Phase 6D.4** covers the application at `ddc3ad6`. Phase 7A adds a Wi-Fi bridge alongside Phase 7C USB mode. Physical ESP32 integration and forecasting accuracy at the target parking site still need validation.
 
 [Windows setup](#windows-setup) · [Run a demonstration](#run-a-demonstration) · [Billing](#billing) · [Forecasting](#forecasting) · [Troubleshooting](#troubleshooting) · [Tests](#tests)
 
@@ -23,7 +23,7 @@ flowchart TB
     Model["Random Forest model bundle"] --> AI
     AI -->|Forecasts and evaluations| DB
     AI -->|Advisory results| App
-    App <-.->|Serial mode only| Board["ESP32 integration pending"]
+    App <-.->|USB serial or signed HTTP| Board["ESP32 bridge"]
 ```
 
 | Component | Responsibility |
@@ -237,13 +237,40 @@ print("Verified backup", target)
 
 Keep backups private and store secrets separately. To test recovery, restore a copy into an isolated project folder with the same software version. Avoid overwriting a live database or mixing it with another snapshot's WAL or SHM files.
 
+## Phase 7A · ESP32 Wi-Fi bench setup
+
+Choose **Hardware · Wi-Fi (ESP32)** in launch.cmd. Simulation is still the default. The laptop displays the selected private IPv4 and the device URL. Verify that address against the Wi-Fi adapter in `ipconfig`. Use a trusted hotspot that allows clients to reach each other. If required, permit inbound TCP 5051 for that ESP32 address on the private network only. Keep the gate actuators isolated during bench checks.
+
+1. Keep a copy of the original ESP32 sketch. Use [the signed bridge](firmware/esp32_parking/esp32_parking.ino) with the ESP32 Arduino core. The old X-Key sketch cannot authenticate. Keep the existing Nios UART connection at 115200, RX 16, TX 17. Verify the board supports those pins.
+2. Generate a private device key once. In PowerShell run `.\venv\Scripts\python.exe -c "import secrets; print(secrets.token_hex(32))"`. Never share the output. Save it privately. The panel expects those same 64 lowercase hexadecimal characters, with no quotes.
+3. Beside the sketch create a local file named `parking_secrets.h` with the following contents. Replace all sample values. The file is ignored by Git. Keep credentials out of screenshots and commits.
+
+```cpp
+#pragma once
+const char *WIFI_SSID = "your hotspot name";
+const char *WIFI_PASS = "your hotspot password";
+const char *SERVER_URL = "http://172.20.10.2:5051/esp";
+const char *ESP_KEY = "replace with your private device key";
+```
+
+4. Select the matching board in Arduino IDE, verify the sketch and upload it. If the laptop IP changes, update SERVER_URL and upload again. Start the panel with the matching address and key. The private start.ps1 must preserve the launcher environment. Do not set PARKING_LINK or change USE_SERIAL.
+5. First observe **Waiting**, then **Synced**. Verify each bay, gate and IR input on the dashboard. Start with both beams clear, then trigger a fresh detection. The STM32 already encodes detection as 1. If no readings arrive, inspect the ESP32 serial log, Wi-Fi isolation, selected address and firewall. Stale readings block commands after five seconds. After 15 seconds the status becomes Disconnected. Fresh readings restore monitoring. Reconcile interrupted sessions manually.
+6. Scan the private phone QR, sign in at /admin on the operator phone, then choose **Gate Camera**. Use the appropriate vehicle QR while the correct IR beam is active. Drivers use their own browser and PIN to pay. The authenticated admin can also confirm a simulated payment. Test free and paid checkout with disconnected motors. Verify gate feedback followed by IR2 clearance and vacancy before relying on automatic completion.
+7. If entry approval expires, verify the vehicle and cancel an uncompleted pending entry before retrying. For lost presence during unpaid checkout, clear and retrigger IR2 and scan the same vehicle again. For an already authorized exit, verify the vehicle and gate before a manual resend. Stop server before switching modes.
+
+### Interface and limits
+
+Only the dedicated LAN listener accepts GET and POST /esp. The phone tunnel targets the separate web server. A single-use two-second challenge, client nonce and HMAC-SHA256 authenticate the exact request and reply. HTTP does not encrypt telemetry. One controller is supported. Never expose port 5051 publicly. The strict P: payload and C:IN_OK / PAY:OK UART commands follow the supplied firmware. A command can be sent at most three times within four seconds per approval. Disconnects and cleared beams invalidate outstanding approvals. Restored sessions never arm themselves. The gate bits report controller state, not measured servo positions. The FPGA does not confirm a transaction ID. Verify obstruction protection, timing and reset behavior on the bench before connecting motors.
+
+Wi-Fi and USB use the same local parking_hardware.db and hardware forecast source (serial). Do not switch transports during a session. This is a supervised prototype. Physical tests and a board-specific build remain necessary. No cloud payment service is used.
+
 ## Phase 7C operating modes
 
 Double-click **launch.cmd**. Choose **Simulation** for the existing phone QR, tunnels and simulated parking controls. Stop and relaunch to change modes. The console fallback stays in simulation. Keep the source defaults unchanged.
 
-For a supervised bench test, isolate gate actuators, verify wiring and close Serial Monitor. Choose **Hardware · laptop only**, refresh ports and verify the ESP32 COM number in Device Manager. Enumeration lists serial devices without identifying the controller. Confirm baud (default 115200) and IR polarity (default HIGH), then click **Start server**. Opening a port can reset a board. Do not operate physical gates before checking firmware and interlocks.
+For a supervised bench test, isolate gate actuators, verify wiring and close Serial Monitor. Choose **Hardware · USB serial (laptop only)**, refresh ports and verify the ESP32 COM number in Device Manager. Enumeration lists serial devices without identifying the controller. Confirm baud (default 115200) and IR polarity (default HIGH), then click **Start server**. Opening a port can reset a board. Do not operate physical gates before checking firmware and interlocks.
 
-Hardware uses a private loopback listener, admin-only gate scans and a separate local `parking_hardware.db`. It disables phone tunnels, and simulated vehicle controls. The server can transmit real commands after synchronization. The firmware must send newline-terminated ASCII `S:IR1,IR2,B1,B2,B3,B4` or `P:IR1,IR2,B1,B2,B3,B4,FREE,GATE_IN,GATE_OUT` periodically. Start with both IR sensors clear, then activate them individually.
+USB mode uses a private loopback listener, admin-only gate scans and a separate local `parking_hardware.db`. It disables phone tunnels and simulated vehicle controls. The server can transmit real commands after synchronization. The firmware must send newline-terminated ASCII `S:IR1,IR2,B1,B2,B3,B4` or `P:IR1,IR2,B1,B2,B3,B4,FREE,GATE_IN,GATE_OUT` periodically. Start with both IR sensors clear, then activate them individually.
 
 - **Waiting** means the port opened without a valid sample yet. Check baud and format.
 - **Synced** means a recent valid packet arrived. Check the four bays and IR polarity manually. This does not verify board identity or motor response.
@@ -252,9 +279,9 @@ Hardware uses a private loopback listener, admin-only gate scans and a separate 
 
 ## ESP32 and checkout
 
-Confirm simulated payments in the Driver Portal or use the authenticated admin backup. No cloud dashboard token is needed. If a private start.ps1 requires a legacy payment token, remove that check locally. This branch retains USB serial and simulation modes. A Wi-Fi bridge needs a separate device listener.
+Confirm simulated payments in the Driver Portal or use the authenticated admin backup. No cloud dashboard token is needed. If a private start.ps1 requires a legacy payment token, remove that check locally. This branch retains USB serial and simulation modes. Wi-Fi uses the dedicated listener described above.
 
-The teammate-maintained ESP32 firmware is separate. The desktop launcher defaults to simulation. The Python serial defaults are `COM4`, `115200` baud and `IR_ACTIVE_LEVEL = 1`. Confirm the actual port, wiring, sensor polarity, packet format, gate commands and acknowledgements with the firmware author. Validate sensors and fail-safe behavior with the mechanism secured before any physical gate test. Review scanner authorization before enabling hardware access.
+The supplied Wi-Fi sketch adapts the original teammate firmware. The desktop launcher defaults to simulation. The Python serial defaults are `COM4`, `115200` baud and `IR_ACTIVE_LEVEL = 1`. Confirm the actual port, wiring, sensor polarity, packet format, gate commands and acknowledgements with the firmware author. Validate sensors and fail-safe behavior with the mechanism secured before any physical gate test. Review scanner authorization before enabling hardware access.
 
 ## Tests
 
