@@ -33,9 +33,9 @@ class ParkingWorkflowTests(unittest.TestCase):
 
         parking.init_db()
 
-        # Prevent tests from sending commands to real hardware or Blynk.
+        # Prevent tests from sending commands to real hardware.
         self.send_patch = patch.object(parking, "send_to_esp32")
-        self.sync_patch = patch.object(parking, "sync_all_to_blynk")
+        self.sync_patch = patch.object(parking, "refresh_ai_async")
 
         self.mock_send = self.send_patch.start()
         self.mock_sync = self.sync_patch.start()
