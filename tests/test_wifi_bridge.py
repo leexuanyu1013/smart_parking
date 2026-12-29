@@ -267,6 +267,49 @@ class Bridge(IsolatedParking, unittest.TestCase):
         self.assertIsNone(p.state["pending_entry"]["candidate"])
         self.assertIsNone(p.get_sessions()[0]["bay_number"])
 
+    def lcd_post(self, packet):
+        h = self.signing(packet)
+        response = self.dev.post("/esp", data=packet, headers=h)
+        self.assertEqual(response.status_code, 200)
+        lcd = response.headers["X-LCD"]
+        signed = f"lcd:{h['X-Nonce']}:{h['X-Client']}:{lcd}"
+        self.assertEqual(response.headers["X-LCD-Signature"],
+                         hmac.digest(KEY.encode(), signed.encode(), "sha256").hex())
+        self.assertRegex(lcd, r"^L:([IWZPTE]|F[0-9]{8})$")
+        return lcd, response.text
+
+    def test_lcd_fee_and_signed_gate_separation(self):
+        self.assertEqual(self.lcd_post(EMPTY), ("L:I", ""))
+        sid = self.parked()
+        frame, reply = self.lcd_post(EXIT)
+        self.assertEqual(frame, "L:F%08d" % round(self.row(sid)["parking_fee"]*100))
+        self.assertEqual(reply, "")
+        self.assertTrue(p.complete_payment(expected_session_id=sid))
+        self.assertEqual(self.lcd_post(EXIT), ("L:P", "PAY:OK"))
+        self.post("P:0,1,0,0,0,0,4,0,1")
+        self.assertEqual(self.lcd_post(EMPTY), ("L:P", ""))
+        p.state["lcd_departure"] = (p.time.monotonic()-1, "L:P")
+        self.assertEqual(self.lcd_post(EMPTY), ("L:T", ""))
+        p.state["lcd_departure"] = (p.time.monotonic()-6, "L:P")
+        self.assertEqual(self.lcd_post(EMPTY), ("L:I", ""))
+
+    def test_lcd_free_never_says_paid(self):
+        self.action("/admin/billing-mode", billing_mode="real")
+        self.parked()
+        self.assertEqual(self.lcd_post(EXIT), ("L:Z", "PAY:OK"))
+        self.post("P:0,1,0,0,0,0,4,0,1")
+        self.assertEqual(self.lcd_post(EMPTY)[0], "L:Z")
+
+    def test_lcd_withdraws_fee_when_car_leaves(self):
+        self.parked()
+        self.assertEqual(self.lcd_post(EMPTY)[0], "L:W")
+        self.assertEqual(self.lcd_post(EXIT)[0], "L:W")
+
+    def test_lcd_farewell_interrupted_by_new_arrival(self):
+        p.state["lcd_departure"] = (p.time.monotonic(), "L:P")
+        self.assertEqual(self.lcd_post(EXIT), ("L:W", ""))
+        self.assertEqual(self.lcd_post(EMPTY), ("L:I", ""))
+
     def test_retry_limit(self):
         self.entry()
         self.assertEqual([self.post(ENTER) for _ in range(4)], ["C:IN_OK"]*3 + [""])
