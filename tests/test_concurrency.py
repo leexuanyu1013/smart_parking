@@ -28,7 +28,7 @@ class IsolatedParking:
             exit_scan_requested=False,
         )
         self.mock_send = self.enterContext(patch.object(parking, "send_to_esp32"))
-        self.mock_sync = self.enterContext(patch.object(parking, "sync_all_to_blynk"))
+        self.mock_sync = self.enterContext(patch.object(parking, "refresh_ai_async"))
         parking.init_db()
 
     def insert_session(self, vehicle="CAR001", bay=1, status="ACTIVE", payment="UNPAID"):
@@ -87,7 +87,7 @@ class PaymentConcurrencyTests(IsolatedParking, unittest.TestCase):
         self.assertFalse(parking.state["payment_in_progress"])
         self.assertEqual(parking.state["bays"], [1, 0, 0, 0])
         self.assertEqual(self.mock_send.call_args_list, [call("PAY:OK"), call("C:OUT_OK,CAR001")])
-        self.mock_sync.assert_called_once_with(extra_updates={"V11": 0})
+        self.mock_sync.assert_called_once_with()
 
     def test_repeated_confirmation_does_not_replace_payment_time_or_resend(self):
         sid = self.prepare_checkout()
