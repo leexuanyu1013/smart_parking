@@ -115,7 +115,7 @@ flowchart TD
 ```
 
 1. **Choose the billing mode before entry.** Use Demo to show payment quickly. Use Real-Time for a short free stay.
-2. **Enter.** Scan `CAR001` at entry. In the admin dashboard, select a free bay and choose **Assign Bay**. Alternatively, use **Simulate Entry** with a vehicle and bay to create an assigned session in one step. Avoid doing both for the same car.
+2. **Enter in simulation.** Scan `CAR001` at entry. In the admin dashboard, select a free bay and choose **Assign Bay**. Alternatively, use **Simulate Entry** with a vehicle and bay to create an assigned session in one step. Avoid doing both for the same car.
 3. **Issue a pass.** Find the open row in the parking sessions table. Choose **Driver PIN → Reveal once** and give the PIN privately to the driver. In **My Parking**, enter the ID and PIN.
 4. **Check out.** Scan the same vehicle at exit or choose **Simulate Exit Scan**. A vehicle awaiting bay assignment cannot check out. A positive balance requires **Pay Now** or an authorized backup confirmation. A zero balance skips payment.
 5. **Clear the exit.** Confirm that the bay remains occupied while the session is `EXIT_AUTHORIZED`. In simulation, select **Vehicle Cleared Exit (Complete Session)**. Check for `COMPLETED`, a free bay and a locked driver pass.
@@ -315,3 +315,11 @@ Before a demonstration, check a paid Demo stay and a free Real-Time stay. Confir
 | Panel remains on Stopping | Let shutdown finish before relaunching. Check the specific parking processes in Task Manager. Avoid ending unrelated Python or tunnel processes. |
 
 When sharing diagnostics, hide the QR and remove invitation URLs, PINs, credentials and identifying parking records.
+
+## Phase 7A.8 · Automatic bay tracking over ESP32 Wi-Fi
+
+Scan one vehicle at IR1. After the controller reports the entry gate open, park in any free bay. The deck displays sensor readings immediately. The session records the bay after three matching reports with exactly one newly occupied bay. Check the session row for the vehicle ID. A red bay alone indicates occupancy only.
+
+For a move, start with both gates closed, beams clear and no entry or checkout underway. Move one car from Bay 2 to empty Bay 1. Within 20 seconds the old bay should clear and the new layout should arrive three times. Check that the same session now lists Bay 1. The server checks the original layout against all unfinished sessions and changes only the bay number. Sensor readings cannot prove identity or detect two cars swapping places.
+
+If the pending entry is ambiguous, interrupted, restored or reaches 60 seconds, physically verify the car before using recovery. Choose its occupied, unclaimed bay. After a conflicting move, compare the session list with the deck and restore the original positions before retrying. Existing assigned sessions are never remapped just because the server starts. Simulation and USB retain their existing workflows.
