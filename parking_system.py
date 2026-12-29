@@ -1015,6 +1015,7 @@ def serial_status():
 def invalidate_sensors():
     with lock:
         if USE_WIFI:
+            state.pop("parked_at_hold", None)
             wifi_bridge.observe(state, lost=True)
         state.update(hw_synced=False, prev_ir1=None, prev_ir2=None,
                      entry_scan_requested=False, exit_scan_requested=False)
@@ -1225,6 +1226,8 @@ def handle_hardware_entry_scan(vehicle_id: str) -> bool:
                 f"{vehicle_id} authorized at entrance. Waiting for exactly 1 bay to become occupied."
             )
             if USE_WIFI:
+                state["entry_scan_requested"] = False
+                state["pending_entry"]["feedback_until"] = time.monotonic() + wifi_bridge.ENTRY_FEEDBACK_SECONDS
                 wifi_bridge.arm(state["pending_entry"])
             authorized = True
 
@@ -1318,6 +1321,8 @@ def assign_bay_to_pending_entry(session_id: int, vehicle_id: str, bay_num: int, 
                 state["pending_entry"] = None
             if not USE_SERIAL:
                 state["bays"][bay_num - 1] = 1
+            if USE_WIFI and state["ir1"]:
+                state["parked_at_hold"] = dict(session_id=session_id, vehicle_id=vehicle_id, bay=bay_num)
             state["last_event"] = f"{vehicle_id} assigned to Bay {bay_num} via {source} (ACTIVE)."
             assigned = True
 
@@ -1442,6 +1447,8 @@ def recover_unpaid(sid, action, reason, target, revision, pending_only=False):
                 state["bays"][target-1] = 1
         if USE_SERIAL and action == "cancel" and old and state["bays"][old-1]:
             message += f" Bay {old} still occupied and unassigned."
+        if state.get("parked_at_hold", {}).get("session_id") == sid:
+            state.pop("parked_at_hold", None)
         state.pop("bay_move", None)
         state["last_event"] = f"{row['vehicle_id']} · {message}"
     refresh_ai_async()
@@ -1770,7 +1777,7 @@ MOVE_WINDOW_SEC = 20
 def recovery_allowed(pe):
     return (not USE_WIFI or pe.get("ambiguous") or
             time.monotonic() - pe["created_ts"] >= PENDING_ENTRY_TIMEOUT_SEC or
-            (not pe.get("gate_cmd_accepted") and not pe.get("wifi_until")))
+            (not pe.get("gate_cmd_accepted") and time.monotonic() >= pe.get("feedback_until", 0)))
 
 
 def stable_bays(record, bays):
@@ -1944,9 +1951,17 @@ def parse_serial_line(raw: str):
             need_sync = True
 
         if ir1_rising:
-            state["entry_scan_requested"] = True
-            state["last_event"] = "IR1 triggered (entrance): scan vehicle QR code."
-            trigger_ir1 = True
+            if USE_WIFI and state["pending_entry"]:
+                # A new beam cycle cannot acknowledge the previous car.
+                prior = state["pending_entry"]
+                prior.update(ambiguous=True, candidate=None)
+                prior.pop("wifi_until", None)
+                prior.pop("feedback_until", None)
+                prior["ack_status"] = "New IR1 detection · verify previous entry"
+            state["entry_scan_requested"] = not (USE_WIFI and state["pending_entry"])
+            if state["entry_scan_requested"]:
+                state["last_event"] = "IR1 triggered (entrance): scan vehicle QR code."
+                trigger_ir1 = True
         elif ir1_falling:
             state["entry_scan_requested"] = False
 
@@ -1971,23 +1986,31 @@ def parse_serial_line(raw: str):
 
         pe = state["pending_entry"]
         if USE_WIFI:
+            parked = state.get("parked_at_hold")
+            if parked and (not ir1 or not new_bays[parked["bay"]-1] or ir2):
+                state.pop("parked_at_hold", None)
             wifi_bridge.observe(state)
             movement = wifi_move(previous, new_bays, was_idle and not any((
                 ir1, ir2, gin, gout, pe, state["pending_exit"], state["exit_authorized"])))
         if (pe is not None and not pe.get("assigning") and not pe.get("ambiguous")
-                and (not USE_WIFI or (pe.get("gate_cmd_accepted") and not recovery_allowed(pe)))):
+                and (not USE_WIFI or (pe.get("wifi_tries") and serial_status() == "Synced"))):
             newly_occ = [
                 i + 1 for i in range(4)
                 if pe["baseline_bays"][i] == 0 and new_bays[i] == 1
             ]
+            if USE_WIFI:
+                pe["candidate"] = None
             if USE_WIFI and any(a and not b for a, b in zip(pe["baseline_bays"], new_bays)):
                 pe["ambiguous"] = True
                 state["last_event"] = "Another bay cleared during entry. Verify the vehicle before recovery."
             elif USE_WIFI and not stable_bays(pe, new_bays):
                 pass
             elif len(newly_occ) == 1:
-                pe["assigning"] = True
-                pending_assign = (pe["session_id"], pe["vehicle_id"], newly_occ[0])
+                if USE_WIFI:
+                    pe["candidate"] = newly_occ[0]
+                if not USE_WIFI or (pe.get("gate_cmd_accepted") and not recovery_allowed(pe)):
+                    pe["assigning"] = True
+                    pending_assign = (pe["session_id"], pe["vehicle_id"], newly_occ[0])
             elif len(newly_occ) > 1:
                 pe["ambiguous"] = True
                 state["last_event"] = (
@@ -2744,6 +2767,7 @@ HTML = """
         <span id="chip-gate-out" class="sensor-chip {{ 'active' if state.gate_out else '' }}"><span class="gate-ico" aria-hidden="true"><span class="gate-post"></span><span class="gate-arm"></span></span>Exit Gate: <b id="val-gate-out">{{ 'OPEN' if state.gate_out else 'CLOSED' }}</b></span>
         <span id="chip-ir1" class="sensor-chip {{ 'active' if state.ir1 else '' }}"><span class="ir-dot" aria-hidden="true"></span>IR1: <b id="val-ir1">{{ 'DETECTED' if state.ir1 else 'CLEAR' }}</b></span>
         <span id="chip-ir2" class="sensor-chip {{ 'active' if state.ir2 else '' }}"><span class="ir-dot" aria-hidden="true"></span>IR2: <b id="val-ir2">{{ 'DETECTED' if state.ir2 else 'CLEAR' }}</b></span>
+        <span id="chip-ir1-hold" class="sensor-chip scan-req {{ '' if state.ir1_hold else 'hidden' }}"><b>IR1 still active · clear before next scan</b></span>
         <span id="chip-scan-in" class="sensor-chip scan-req {{ '' if state.entry_scan_requested else 'hidden' }}"><b>[Scan Entry QR]</b></span>
         <span id="chip-scan-out" class="sensor-chip scan-req {{ '' if state.exit_scan_requested else 'hidden' }}"><b>[Scan Exit QR]</b></span>
       </div>
@@ -2770,9 +2794,9 @@ HTML = """
         </div>
         <div class="hud-box" id="telemetry-hud">
           <div class="hud-title">Vehicle Telemetry HUD</div>
-          <div class="hud-row"><span>Vehicle ID</span><b id="hud-veh">{{ state.pending_exit.vehicle_id if state.pending_exit else (state.exit_authorized.vehicle_id if state.exit_authorized else (state.pending_entry.vehicle_id if state.pending_entry else 'STANDBY')) }}</b></div>
-          <div class="hud-row"><span>Position</span><b id="hud-pos">{{ 'EXIT KIOSK (IR2)' if state.pending_exit else ('EXIT RELEASE' if state.exit_authorized else ('ENTRY GATE (IR1)' if state.pending_entry else 'IDLE DECK')) }}</b></div>
-          <div class="hud-row"><span>Motion</span><b id="hud-mot">{{ 'STOPPED (PAY)' if state.pending_exit else ('DEPARTING' if state.exit_authorized else ('WAITING SCAN' if state.pending_entry else 'IDLE')) }}</b></div>
+          <div class="hud-row"><span>Vehicle ID</span><b id="hud-veh">{{ state.pending_exit.vehicle_id if state.pending_exit else (state.exit_authorized.vehicle_id if state.exit_authorized else (state.pending_entry.vehicle_id if state.pending_entry else (state.parked.vehicle_id if state.parked else 'STANDBY'))) }}</b></div>
+          <div class="hud-row"><span>Position</span><b id="hud-pos">{{ 'EXIT KIOSK (IR2)' if state.pending_exit else ('EXIT RELEASE' if state.exit_authorized else (state.pending_entry.position if state.pending_entry else ('BAY 0' ~ state.parked.bay if state.parked else 'IDLE DECK'))) }}</b></div>
+          <div class="hud-row"><span>Motion</span><b id="hud-mot">{{ 'STOPPED (PAY)' if state.pending_exit else ('DEPARTING' if state.exit_authorized else (state.pending_entry.motion if state.pending_entry else ('PARKED' if state.parked else 'IDLE'))) }}</b></div>
           <div class="hud-row"><span>Fee Due</span><b id="hud-fee">{{ ('RM ' + '%.2f'|format(state.pending_exit.fee)) if (state.pending_exit and state.pending_exit.fee is not none) else ('UNPAID' if state.pending_exit else (('FREE' if state.exit_authorized.free else 'PAID') if state.exit_authorized else '-')) }}</b></div>
           <div class="hud-row"><span>Gate State</span><b id="hud-gate">{{ 'LOCKED' if state.pending_exit else ('OPEN' if ((not wifi and state.exit_authorized) or state.gate_out or state.gate_in) else 'CLOSED') }}</b></div>
           <div class="hud-row"><span>Sensors</span><b id="hud-sens">{{ ('IR1:' + ('ON' if state.ir1 else 'OFF') + ' / IR2:' + ('ON' if state.ir2 else 'OFF')) }}</b></div>
@@ -3217,9 +3241,9 @@ HTML = """
         if (seq4Note) seq4Note.textContent = ea ? (ea.ir2_cleared ? "EXIT CLEARED" : (outOpen ? "GATE RELEASED" : "WAITING FOR GATE")) : "LOCKED";
       }
       const setHud = (id, t, c) => { const el = document.getElementById(id); if (el) { el.textContent = t; el.className = c || ""; } };
-      setHud("hud-veh", px ? (px.vehicle_id || "-") : (ea ? (ea.vehicle_id || "-") : (pe ? (pe.vehicle_id || "-") : "STANDBY")), "");
-      setHud("hud-pos", px ? "EXIT KIOSK (IR2)" : (ea ? "EXIT RELEASE" : (pe ? "ENTRY GATE (IR1)" : "IDLE DECK")), px ? "warn-t" : (ea ? "ok-t" : ""));
-      setHud("hud-mot", px ? "STOPPED (PAY)" : (ea ? "DEPARTING" : (pe ? "WAITING SCAN" : "IDLE")), px ? "err-t" : (ea ? "ok-t" : ""));
+      setHud("hud-veh", px ? (px.vehicle_id || "-") : (ea ? (ea.vehicle_id || "-") : (pe ? pe.vehicle_id : (st.parked ? st.parked.vehicle_id : "STANDBY"))), "");
+      setHud("hud-pos", px ? "EXIT KIOSK (IR2)" : (ea ? "EXIT RELEASE" : (pe ? pe.position : (st.parked ? "BAY 0" + st.parked.bay : "IDLE DECK"))), px ? "warn-t" : (ea ? "ok-t" : ""));
+      setHud("hud-mot", px ? "STOPPED (PAY)" : (ea ? "DEPARTING" : (pe ? pe.motion : (st.parked ? "PARKED" : "IDLE"))), px ? "err-t" : (ea ? "ok-t" : ""));
       setHud("hud-fee", (px && px.fee !== null && px.fee !== undefined) ? ("RM " + fmt(px.fee, 2)) : (px ? "UNPAID" : (ea ? settlement : "-")), px ? "warn-t" : (ea ? "ok-t" : ""));
       setHud("hud-gate", px ? "LOCKED" : ((outOpen || inOpen) ? "OPEN" : "CLOSED"), px ? "err-t" : ((outOpen || inOpen) ? "ok-t" : ""));
       setHud("hud-sens", "IR1:" + (st.ir1 ? "ON" : "OFF") + " / IR2:" + (st.ir2 ? "ON" : "OFF"), (st.ir1 || st.ir2) ? "warn-t" : "");
@@ -3705,7 +3729,7 @@ HTML = """
       // Restored transactions are shown at their current stable checkpoint.
       // We only animate transitions that occur while the page is open.
       const road = roadPointAt(0.5);
-      if (INITIAL_PENDING_ENTRY) {
+      if (INITIAL_PENDING_ENTRY && !INITIAL_PENDING_ENTRY.candidate) {
         const gate = gateRoadPoint("entry-lane", 0);
         setVehicleSprite({ x: gate.x - 58, y: road.y }, INITIAL_PENDING_ENTRY.vehicle_id, "entry-wait", 90);
       } else if (INITIAL_PENDING_EXIT) {
@@ -3730,7 +3754,7 @@ HTML = """
       if (vehicleMotionBay) setBayCarMoving(vehicleMotionBay, false);
       vehicleMotionBay = null;
       vehicleMotionSessionId = null;
-      if (st.pending_entry) {
+      if (st.pending_entry && !st.pending_entry.candidate) {
         setVehicleSprite(gateRoadPoint("entry-lane", -58), st.pending_entry.vehicle_id, "entry-wait", 90);
       } else if (st.pending_exit) {
         vehicleMotionBay = Number(st.pending_exit.bay);
@@ -3847,6 +3871,7 @@ HTML = """
       document.getElementById("val-ir1").textContent = st.ir1 ? "DETECTED" : "CLEAR";
       document.getElementById("chip-ir2").classList.toggle("active", Boolean(st.ir2));
       document.getElementById("val-ir2").textContent = st.ir2 ? "DETECTED" : "CLEAR";
+      document.getElementById("chip-ir1-hold").classList.toggle("hidden", !st.ir1_hold);
       document.getElementById("chip-scan-in").classList.toggle("hidden", !st.entry_scan_requested);
       document.getElementById("chip-scan-out").classList.toggle("hidden", !st.exit_scan_requested);
       const aiHead = (st.pred_bays !== null && st.pred_bays !== undefined)
@@ -7348,6 +7373,15 @@ def build_admin_state_snapshot():
         if pe_copy:
             pe_copy["recovery"] = bool(recovery_allowed(pe_copy))
             pe_copy["automatic"] = USE_WIFI
+            candidate = pe_copy.get("candidate") if serial_status() == "Synced" else None
+            pe_copy["candidate"] = candidate
+            if candidate:
+                pe_copy["ack_status"] += f" · Bay {candidate:02d} detected, identity unverified"
+            pe_copy["position"] = f"BAY {candidate:02d} · UNVERIFIED" if candidate else "ENTRY GATE (IR1)"
+            pe_copy["motion"] = ("VERIFY ENTRY" if USE_WIFI and pe_copy["recovery"] else
+                                 "VERIFYING BAY" if candidate else
+                                 "FINDING BAY" if pe_copy.get("gate_cmd_accepted") else
+                                 "ENTRY AUTHORIZED")
         elapsed = int(max(0.0, time.monotonic() - pe_copy["created_ts"])) if pe_copy else 0
         return {
             "bays": bays,
@@ -7361,6 +7395,8 @@ def build_admin_state_snapshot():
             "ir1": state["ir1"],
             "ir2": state["ir2"],
             "entry_scan_requested": state["entry_scan_requested"],
+            "parked": state.get("parked_at_hold") if USE_WIFI and serial_status() == "Synced" else None,
+            "ir1_hold": bool(USE_WIFI and state["ir1"] and not state["entry_scan_requested"]),
             "exit_scan_requested": state["exit_scan_requested"],
             "ai_risk": state["ai_risk"],
             "pred_occ_pct": state["pred_occ_pct"],
