@@ -297,7 +297,7 @@ def supervise_phone(job, app, tunnel, ngrok, port, key, stop, notify, switches, 
     """One active child and private event queue per attempt. Never reuse stale events."""
     origin = f"http://{LOCAL}:{port}"
     env = {k: v for k, v in os.environ.items() if k.upper() not in
-           {"ADMIN_PASSWORD", "FLASK_SECRET_KEY", "BLYNK_TOKEN", "PARKING_LAUNCH_INVITE",
+           {"PARKING_WIFI", "ESP_KEY", "ADMIN_PASSWORD", "FLASK_SECRET_KEY", "BLYNK_TOKEN", "PARKING_LAUNCH_INVITE",
             "PARKING_LAPTOP_KEY", "NGROK_AUTHTOKEN", "NGROK_API_KEY"}}
     provider = "ngrok" if ngrok else "Cloudflare"
     reason = "" if ngrok else "ngrok not found. "
@@ -519,7 +519,11 @@ def run(job, server, tunnel, port, open_browser, stop, notify=None, switches=Non
         env.pop("NGROK_API_KEY", None)
         hidden = {"creationflags": subprocess.CREATE_NO_WINDOW} if notify and os.name == "nt" else {}
         env.pop("PARKING_DEVICE", None)
-        if hardware:
+        env.pop("PARKING_WIFI", None)
+        wifi = hardware and hardware[0] == "wifi"
+        if wifi:
+            env["PARKING_WIFI"] = json.dumps(hardware[1:])
+        elif hardware:
             env["PARKING_DEVICE"] = json.dumps(hardware)
         print("Starting Waitress in hardware mode..." if hardware else "[1/2] Starting Waitress in simulation mode...")
         app = children["Parking server"] = subprocess.Popen(
@@ -531,10 +535,12 @@ def run(job, server, tunnel, port, open_browser, stop, notify=None, switches=Non
             app.stdin.write(b"run\r\n")
         app.stdin.close()
         deadline = time.monotonic() + 60
-        while not ((hardware or ready(port, key)) and ready(laptop_port, laptop_key, "parking-local-access")):
+        while not (((hardware and not wifi) or ready(port, key)) and ready(laptop_port, laptop_key, "parking-local-access")):
             if stop():
                 return
             if hardware and app.poll() is not None:
+                if wifi:
+                    raise LaunchError("Check the laptop IPv4 address, port 5051 and startup settings.")
                 raise LaunchError("Hardware startup failed. Check port, close Serial Monitor and verify server settings.")
             check_children(children)
             if time.monotonic() >= deadline:
@@ -554,7 +560,17 @@ def run(job, server, tunnel, port, open_browser, stop, notify=None, switches=Non
             open_browser(local_link)
         except OSError:
             print("Browser did not open. Copy the full laptop link above.")
-        if hardware:
+        if wifi:
+            if sensor_status(laptop_port, laptop_key) in ("Simulation", "Unavailable"):
+                raise LaunchError("Wi-Fi mode unavailable. Verify start.ps1 preserves the launcher environment.")
+            def monitor_device():
+                while not done.is_set():
+                    status = sensor_status(laptop_port, laptop_key)
+                    if notify:
+                        notify("wifi", status, f"http://{hardware[1]}:5051/esp")
+                    done.wait(1)
+            threading.Thread(target=monitor_device, daemon=True).start()
+        elif hardware:
             while not stop():
                 check_children(children)
                 status = sensor_status(laptop_port, laptop_key)
@@ -578,7 +594,7 @@ def run(job, server, tunnel, port, open_browser, stop, notify=None, switches=Non
                 raise LaunchError("cloudflared.exe was not found.")
             print("[2/2] Connecting Cloudflare Quick Tunnel...")
             public_env = {k: v for k, v in os.environ.items() if k.upper() not in
-                          {"ADMIN_PASSWORD", "FLASK_SECRET_KEY", "BLYNK_TOKEN", "PARKING_LAUNCH_INVITE", "PARKING_LAPTOP_KEY", "NGROK_AUTHTOKEN", "NGROK_API_KEY"}}
+                          {"PARKING_WIFI", "ESP_KEY", "ADMIN_PASSWORD", "FLASK_SECRET_KEY", "BLYNK_TOKEN", "PARKING_LAUNCH_INVITE", "PARKING_LAPTOP_KEY", "NGROK_AUTHTOKEN", "NGROK_API_KEY"}}
             proxy = children["Cloudflare"] = subprocess.Popen(
                 [*tunnel, "tunnel", "--no-autoupdate", "--url", f"http://{LOCAL}:{port}"],
                 cwd=ROOT, env=public_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
