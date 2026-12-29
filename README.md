@@ -1,550 +1,288 @@
 # Smart IoT Parking Occupancy and Management System
 
-A four-bay smart parking project built around a Python/Flask web application, SQLite session storage, Random Forest occupancy forecasting, and an ESP32-based hardware interface. The repository also includes scripts for generating and comparing AI models.
+A four-bay parking demonstrator that tracks vehicles from entry to exit and forecasts occupancy 30 minutes ahead. A Windows laptop runs the parking server. A phone camera reads vehicle QR codes to simulate automatic number plate recognition (ANPR). Drivers can check a private parking pass and confirm a simulated payment.
 
-> **Project status:** This README documents the original application baseline at commit `ac975814cc6630d05f7e8795e8173735f8e6e621`, together with the documentation, dependency, and automated testing additions made during Phases 2 and 3A–3D.2, 3D.4 and 3E. Hardware firmware is maintained separately by a teammate and is not currently included in this repository. Verify the local configuration before connecting physical hardware or exposing the application to a network.
+**Software milestone · Phase 6D.4** covers the application at `ddc3ad6`. The desktop launcher runs in simulation mode. Physical ESP32 integration and forecasting accuracy at the target parking site still need validation.
 
-## Features represented in the repository
+[Windows setup](#windows-setup) · [Run a demonstration](#run-a-demonstration) · [Billing](#billing) · [Forecasting](#forecasting) · [Troubleshooting](#troubleshooting) · [Tests](#tests)
 
-- Four parking-bay occupancy state in the application.
-- Driver-facing and administrator-facing web interfaces (the tracked HTML template currently includes `templates/admin_dashboard.html`; other pages may be rendered from Python strings).
-- Flask routes and application logic in `parking_system.py`.
-- Waitress entry point in `serve_waitress.py`.
-- SQLite storage for parking sessions and AI prediction records. The database file is created locally at runtime and is intentionally not tracked.
-- Vehicle identifiers such as `CAR001`–`CAR004` represented by QR codes in the demonstration workflow. The QR code identifies the vehicle; it is not a session-specific payment token.
-- Optional serial communication with an ESP32.
-- Blynk integration through an environment-provided token.
-- A 30-minute occupancy forecast using a Random Forest regressor and classifier.
+## System architecture
 
-Some functions depend on local configuration, a running ESP32, Blynk setup, or external tunnel software. The presence of source code does not mean those integrations have been verified on every machine.
+The black-and-gold desktop panel manages the server and phone connection. The dashboard and driver portal share one Flask application and one SQLite database. A phone tunnel can fail while the laptop dashboard continues to work.
 
-## Repository structure
-
-```text
-smart_parking/
-├── parking_system.py
-├── serve_waitress.py
-├── train_ai.py
-├── generate_synthetic_train_ai.py
-├── compare_parking_ai_models.py
-├── parking_model.pkl
-├── parking_model_synthetic.pkl
-├── dataset.csv
-├── synthetic_parking_4bay.csv
-├── parking_history.csv
-├── generate_cert.py
-├── templates/
-│   └── admin_dashboard.html
-├── requirements.txt
-├── tests/
-│   ├── test_baseline.py
-│   ├── test_occupancy_history.py
-│   ├── test_forecast_evaluation.py
-│   ├── test_billing_modes.py
-│   ├── test_ai_demo.py
-│   ├── test_visualisation.py
-│   ├── test_parking_workflow.py
-│   ├── test_concurrency.py
-│   ├── test_recovery.py
-│   ├── test_api_security.py
-│   ├── test_admin_authentication.py
-│   ├── test_driver_pin.py
-│   └── test_session_validation.py
-└── README.md
-```
-The `tests/` directory contains the automated baseline and parking transaction workflow tests added during Phase 2. The `firmware/` directory is a planned location for the teammate-maintained ESP32 `.ino` file and is not currently included. The synthetic four-bay dataset is tracked in the original repository and can be regenerated locally by `generate_synthetic_train_ai.py`. Phase 3A–3C adds concurrency, recovery and API/administrative feedback tests. Phase 3D.1 adds admin authentication tests.
-
-Local databases, certificates/private keys, virtual environments, startup scripts, and backup copies are excluded by `.gitignore`.
-
-## Software requirements
-
-- Windows 10/11 (commands below use PowerShell)
-- Python 3.12 recommended for the currently tested environment
-- Git
-- The Python packages listed in `requirements.txt`
-- Optional for hardware operation: ESP32 firmware, USB serial connection, and the matching hardware/sensor setup
-- Optional for remote demonstration: Cloudflare Tunnel or another correctly configured reverse proxy
-
-The current tested environment used Python `3.12.10` and the pinned package versions in `requirements.txt`. Both saved model bundles were successfully loaded and produced predictions with scikit-learn `1.10.0` in that environment. This is a compatibility check, not a real-world model-accuracy validation.
-
-## Installation (Windows PowerShell)
-
-Clone the repository and enter its directory:
-
-```powershell
-git clone https://github.com/leexuanyu1013/smart_parking.git
-cd smart_parking
+```mermaid
+flowchart TB
+    Panel["launch.cmd and desktop control panel"] -->|Starts and stops| Server["Waitress"]
+    Panel -->|Manages one provider| Tunnel["ngrok Free or Cloudflare Quick Tunnel"]
+    Laptop["Laptop browser"] -->|Private loopback port| Server
+    Phone["Phone browser"] -->|HTTPS| Tunnel
+    Tunnel -->|Loopback HTTP| Server
+    Server --> App["Flask parking application"]
+    App <--> DB[("SQLite parking.db")]
+    App -->|Occupancy samples| AI["30-minute forecast worker"]
+    Model["Random Forest model bundle"] --> AI
+    AI -->|Forecasts and evaluations| DB
+    AI -->|Advisory results| App
+    App <-.->|Optional telemetry and payment backup| Blynk["Blynk"]
+    App <-.->|Serial mode only| Board["ESP32 integration pending"]
 ```
 
-Create and activate a virtual environment:
+| Component | Responsibility |
+| --- | --- |
+| [launch.cmd](launch.cmd) and [control_panel.py](control_panel.py) | Start the Windows panel, display service status and generate the phone QR locally. |
+| [launch_parking.py](launch_parking.py) | Supervise child processes, verify both access paths and switch tunnels. |
+| [serve_waitress.py](serve_waitress.py) | Run Waitress, check per-launch invitations and separate laptop and phone cookies. |
+| [parking_system.py](parking_system.py) | Serve Flask pages and APIs, enforce parking transitions, persist data, run forecasts and communicate with optional integrations. |
+| [tests](tests/) | Exercise parking, billing, authentication, forecasting, launch and shutdown behavior. |
+
+## Windows setup
+
+### Existing installation
+
+If the Phase 6C.3 panel already works, keep your local `venv`, `start.ps1`, credentials and `parking.db`. This documentation update requires no reinstall, retraining or database migration. For daily use, double-click **launch.cmd**.
+
+### Fresh installation
+
+Use Windows 10 or 11, Git and 64-bit Python 3.12. The project was tested with Python 3.12.10. Use a trusted checkout because loading a serialized model can execute code.
 
 ```powershell
+git clone --branch docs/phase-6d4-software-guide https://github.com/leexuanyu1013/smart_parking.git
+Set-Location .\smart_parking
 py -3.12 -m venv venv
-.\venv\Scripts\Activate.ps1
+.\venv\Scripts\python.exe -m pip install -r .\requirements.txt -r .\requirements-panel.txt
+.\venv\Scripts\python.exe -m pip check
 ```
 
-Install the pinned dependencies:
+The explicit branch selects the documented version while the default branch may still contain an earlier milestone. The second requirements file installs PySide6 Essentials and the QR generator.
+
+### Local configuration
+
+Keep `USE_SERIAL = False`. The launcher uses a local `start.ps1` if present and calls it with `-Tunnel`. This private script is excluded from Git. If you supply one, it must start the project’s `serve_waitress.py` in the foreground and preserve the launcher’s environment. Without it, the launcher starts Waitress directly.
+
+| Setting | Use |
+| --- | --- |
+| `ADMIN_PASSWORD` | Required for administrator login and launcher startup. Use a strong, private password. |
+| `FLASK_SECRET_KEY` | Required for launcher startup. Keep a long random value stable across restarts. Changing it invalidates signed sessions and can require replacing driver PINs. |
+| `BLYNK_TOKEN` | Optional device token. Leave unset for an isolated software demonstration. |
+| `PORT` | Tunnel origin port, normally `5000`. The launcher picks a separate local browser port. |
+| `NGROK_EXE` and `CLOUDFLARED_EXE` | Optional absolute executable paths if Windows cannot find the programs. |
+
+For a first run without `start.ps1`, use these masked prompts in PowerShell. Store the secret key privately and reuse it on the next launch. The variables below apply only to this terminal and its children.
 
 ```powershell
-python -m pip install --upgrade pip
-python -m pip install -r .\requirements.txt
-python -m pip check
+$env:ADMIN_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host 'Admin password' -AsSecureString)).Password
+$env:FLASK_SECRET_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Stable Flask secret key' -AsSecureString)).Password
 ```
 
-If PowerShell blocks activation, you can call the virtual-environment interpreter directly without activating it:
+To launch by double-clicking from Explorer, make the same settings available to that process through your private startup configuration. Never commit secrets, driver PINs, invitations, database copies or local setup scripts.
 
-```powershell
-.\venv\Scripts\python.exe -m pip install -r .\requirements.txt
-```
+### Phone access
 
-## Configuration and secrets
+1. Install the [Windows ngrok agent](https://ngrok.com/download/windows). Authenticate once using the command from your ngrok account in a private terminal. Keep the token in the local agent configuration. Run `ngrok version` and `ngrok config check`. Leave the agent API on loopback port `4040`.
+2. For backup access, install [cloudflared](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) and check `cloudflared.exe --version`. A Quick Tunnel uses a temporary address. Neither route requires buying a domain.
+3. Stop any previous parking launcher and standalone tunnel for this project. Run `.\launch.cmd` in the configured PowerShell window. Wait for **Waitress · Online**. The launcher opens the laptop website automatically.
+4. Look at the **service name** on the left. The top button names the provider you can switch to. When **ngrok Free · Ready** appears, scan the website QR with the phone camera. Tap **Visit Site** if prompted. Use the same browser for the parking pages.
+5. Keep the laptop awake. **Hide QR** conceals the invitation on screen. Anyone who already copied it can still use it for that launch. **Stop server** or closing the panel ends the session. Relaunch to rotate invitations.
 
-Set configuration values in the process environment. Do not commit passwords, API tokens, Flask secret keys, private keys, or local `.env` files.
+The launcher verifies the ngrok endpoint against this Waitress instance. It tries Cloudflare if ngrok is missing, exits or goes 45 seconds without successful verification. **Use Cloudflare** and **Use ngrok** switch the phone route while Waitress stays running. Scan the replacement QR after switching. Switching providers keeps the same invitation secret until restart.
 
-Example for the current PowerShell session (replace the placeholders locally; do not paste real values into source code or issue reports):
+For a laptop-only check, use `.\venv\Scripts\python.exe .\serve_waitress.py` with local settings and open `http://127.0.0.1:5000`. This direct launch lacks the panel's temporary invitation guard. Keep it on loopback and do not tunnel it manually. The separate `.\launch.cmd console` fallback uses Cloudflare and the invitation guard. Press **Q** in that console to stop it.
 
-```powershell
-$env:ADMIN_PASSWORD = "<set-a-strong-admin-password>"
-$env:FLASK_SECRET_KEY = "<set-a-long-random-secret>"
-$env:BLYNK_TOKEN = "<set-your-blynk-device-token>"
-```
+## Run a demonstration
 
-`FLASK_SECRET_KEY` should be a long, unpredictable value and must remain stable across restarts when persistent browser sessions are required. Rotate any token or credential that may have been exposed. The repository's `.gitignore` excludes local `start.ps1`, `.env` files, certificate files, private keys, and SQLite database files; still check that secrets have never been committed before publishing changes.
+### Which QR code should I scan?
 
-### Session and API validation (Phases 3D.4 and 3E)
-
-The scanner remains a supervised ANPR demonstration with no extra login or PIN. Keep it on a trusted, isolated demo network. Anyone who can reach the scanner can initiate entry or checkout. Keep the unguarded scanner off public tunnels. Phase 6A gates the whole simulation with a temporary invitation. Every invited browser can use the scanner. Do not connect physical gates to this demo.
-
-- Dashboard polling no longer refreshes permanent cookies. Reloading My Parking checks the live ticket before resuming a pass. Existing admin and driver time limits apply.
-- Simulated vehicles use CAR001 through CAR004. Session IDs must be positive SQLite integers. Small form and JSON submissions are capped at 64 KiB. The camera decodes QR codes locally.
-- Responses prevent caching, framing and MIME sniffing and limit referrers to the same origin. Open pages directly, outside an iframe.
-- Run the validation commands below. The suite includes a three-browser simulated transaction and checks that clearance revokes driver access. For a manual check use separate administrator, scanner and driver browsers. Scan entry, assign the bay, reveal and enter the driver PIN, scan exit, pay and clear the exit. Confirm the bay is free and the pass no longer opens. No database or dependency change from Phase 3D.2.
-
-### Driver tickets (Phase 3D.2)
-
-1. Stop the server and back up parking.db (including any WAL and SHM files) before upgrading. Startup adds driver_passes and a cleanup trigger. Existing parking records are retained. Use a stable, private FLASK_SECRET_KEY across restarts. Changing it requires replacing previously issued PINs.
-2. Scan the same vehicle QR at entry and exit as before. An entry creates a random ticket seed. In Admin Dashboard, scroll to the parking_sessions table, locate the open session and choose **Driver PIN** beside the vehicle. Choose **Reveal once** and privately give the six digits to that driver. The dialog closes after 30 seconds or when hidden. Existing open sessions can also be issued a ticket. **Replace PIN** revokes the previous PIN and all grants for this session. Confirm the driver's identity before replacing.
-3. In a separate driver browser or private window open /my-parking. Enter the plate ID and PIN (including leading zeroes). Keep the admin browser private. One driver pass is active per browser session. Use **Lock pass** before handing over the device. Authorization lasts up to 30 minutes. Unlock again with the current PIN if the session remains open. Admin login/logout clears grants in the same browser.
-4. Scan at exit to prepare checkout. Pay Now is simulated and requires a matching authorized session. After physical or simulated clearance, or cancellation, access ends. The public deck still shows occupancy without vehicle IDs.
-
-Five consecutive failed six-digit attempts block new PIN verification for that ticket for five minutes, across browsers. Successful verification resets the count. The PIN stays out of dashboard polling, URLs and SQLite plaintext. The verifier uses a server-keyed HMAC. Keep the server key separate from database backups. Browser grants are signed cookies. Locking clears the current browser grant, but to invalidate a copied cookie use Replace PIN. Only use on a trusted demo setup. Scanner authorization is still pending.
-
-### Administrator login protection (Phase 3D.1)
-
-- Five failed password attempts from the same client IP within a five-minute window trigger a five-minute cooldown. The fifth failure and subsequent attempts during the cooldown return HTTP 429 with a `Retry-After` header; even a correct password must wait. Four earlier failures return HTTP 401. A successful login before the limit clears the failure counter. Requests rejected by CSRF do not count as password attempts.
-- The login throttle is thread-safe and bounded to 1,024 tracked client addresses; if full, further new addresses are temporarily rejected. Entries expire automatically on the next login attempt. It is local to one application process and resets on restart; clients sharing an IP share the limit. Distributed attacks or production deployments require additional shared/account-level or upstream protection.
-- Login uses the existing `ADMIN_PASSWORD` environment variable; if unset, login is unavailable (HTTP 503). The existing Flask secret and cookie settings remain in use. Login rotates the CSRF token.
-- Admin authorization expires 30 minutes after successful login regardless of dashboard polling. Old sessions without the new authentication timestamp require login again. Unauthenticated browser pages redirect to login; admin JSON/AJAX requests with valid CSRF (where applicable) return HTTP 401. Admin responses and login pages are marked no-store; logout remains a CSRF-protected POST and clears the browser session. Signed client-side cookies are not centrally revocable; a stolen cookie can remain valid until its original expiry, so use HTTPS for remote access and protect the Flask secret.
-- For local testing keep `TRUST_PROXY=0`. Enable it only behind an explicitly trusted, correctly configured proxy that overwrites/sanitizes forwarded headers and prevents direct external access to the backend. The limiter uses Flask's resolved client address, not raw headers. All clients may share a limit if a proxy does not expose trusted client addresses.
-- Scanner authorization remains a separate planned phase. Do not expose the prototype publicly or connect live payment/hardware solely on the basis of this admin protection.
-
-For a local manual check, open the admin login, submit an incorrect password five times, observe the retry message, then wait five minutes and confirm your correct password works. The automated tests use controlled clocks so the test suite does not wait five or thirty minutes. No additional packages or database migrations are required.
-
-### Important application settings
-
-The baseline source defines these defaults in `parking_system.py`:
-
-- `USE_SERIAL = False`: software/simulation mode by default.
-- `SERIAL_PORT = "COM4"`: change to the actual ESP32 COM port when enabling serial mode.
-- `BAUD_RATE = 115200`.
-- `FLASK_HOST = "127.0.0.1"`: local-machine binding by default.
-- `DEMO_TIME_SCALE = True`: initial billing default for a new database or its first billing upgrade.
-- `RATE_PER_HOUR = 2.00`.
-
-These are source-level settings, not all environment variables. Review the current application code before changing them. Do not expose the development server to a LAN or the public internet without reviewing authentication, CSRF protection, proxy configuration, and all public API/gate routes.
-
-## Billing for new entries
-
-On the Admin Dashboard, open **Live Bays & Hardware Deck**, choose **Billing for new entries** above the AI clock, then click **Save billing mode**. The choice persists in SQLite across restarts. Demo charges RM2 per started hour with a one-hour minimum. Real-Time is free for stays under two hours. The fee starts at RM2 at exactly two hours and rises by RM2 at each subsequent full hour.
-
-| Mode | One billed hour | Fee for 10 real minutes |
+| Item | Who uses it | What it does |
 | --- | --- | --- |
-| Demo | 10 seconds | RM120 |
-| Real-Time | 60 minutes | RM0 |
+| Website QR on the laptop panel | Trusted demo participants | Opens this launch's private HTTPS invitation. Treat it like a credential. |
+| Vehicle QR on a toy car | Operator using `/scan` | Represents a plate. Encode the plain text `CAR001`, `CAR002`, `CAR003` or `CAR004`. Scan the same code at entry and exit. |
+| Six-digit driver PIN | Driver using `/my-parking` | Unlocks a particular open session together with the vehicle ID. Preserve leading zeroes. |
 
-Duration is shown as hours, minutes and seconds. Real-Time checkout at 01:59:59 costs RM0, 02:00:00 through 02:59:59 costs RM2, 03:00:00 through 03:59:59 costs RM4, and 04:00:00 costs RM6. The exit scan freezes the fee. Existing pending and completed fees are preserved.
+The overview at `/` shows available bays and the forecast. The administrator uses `/admin` for the live parking deck, vehicle animations, gate and sensor status, bay assignment, transaction history and AI tools. Use separate browser sessions for the administrator, scanner and driver. Open the invitation once in each phone browser used for the demo.
 
-Free checkouts skip payment and authorize exit. The bay stays occupied until exit clearance. The database uses PAID as the existing settlement flag for a zero balance, with a zero fee and no payment timestamp. The dashboard shows FREE. Exclude zero fees when counting paid transactions.
+### Parking workflow
 
-Each entry records its own mode, including scans waiting for a bay. Check the session duration column or the driver ticket to see which mode applies. Switching modes leaves existing fees, the AI forecast clock and simulated payment behavior unchanged.
-
-Back up parking.db before the first startup. The automatic upgrade adds billing_settings and parking_sessions.billing_mode. Older records lack a stored mode, so the upgrade assumes the previous DEMO_TIME_SCALE setting for them. It preserves stored fees. Avoid running an older version against active mixed-mode sessions because it ignores the saved mode.
-
-## Phase 6C • ngrok Free and Cloudflare backup
-
-The simulation panel starts Waitress locally, then tries ngrok. Keep your existing
-Phase 6B setup and cloudflared installation. No paid domain is required.
-
-1. Install the current [Windows ngrok agent](https://ngrok.com/download/windows)
-   and open a new PowerShell window. Run `ngrok version`.
-2. Follow the **Your Authtoken** instructions in your ngrok dashboard once on
-   this laptop. Use `ngrok config add-authtoken YOUR_TOKEN` with your own token
-   in a private terminal. The agent saves it in your user configuration.
-   Keep the token out of Git, chat, screenshots and the project folder.
-3. Run `ngrok config check`. Leave the agent API on its default loopback port
-   4040. Close any standalone ngrok agent before starting the panel. The panel
-   finds ngrok.exe on PATH or through the NGROK_EXE environment variable.
-4. Double-click **launch.cmd**. Check the provider name before scanning the
-   private QR. On ngrok Free, tap **Visit Site** if prompted. The assigned
-   HTTPS hostname stays the same between launches. Scan the new invitation
-   each launch. Your admin password and driver PIN still apply.
-5. **Use Cloudflare** or **Use ngrok** changes the phone tunnel while keeping
-   Waitress running. Scan the replacement QR after switching. A switch keeps
-   the current launch's invitation secret. Stop and relaunch to rotate it.
-   **Stop server** closes the active tunnel and local server.
-
-The panel checks the agent endpoint name and local destination, then verifies
-the guarded website without sending the invitation. It falls back to Cloudflare
-if ngrok is missing, exits, or goes 45 seconds without verification. If both
-are unavailable the laptop website remains usable. Check the free plan's
-request and traffic limits if problems persist. Startup speed depends on the
-network. Console mode still uses Cloudflare only.
-
-## Phase 6B Smart Parking Control Panel
-
-Use the same Windows setup as Phase 6A below. Stop the previous launcher first.
-Install the desktop packages once from the project folder in PowerShell.
-
-```powershell
-.\venv\Scripts\python.exe -m pip install -r .\requirements-panel.txt
+```mermaid
+flowchart TD
+    Scan["Scan vehicle at entry"] --> Pending["ACTIVE · awaiting bay"]
+    Pending -->|Assign Bay| Parked["ACTIVE · bay occupied"]
+    Pending -->|Cancel pending entry| Cancel["CANCELLED"]
+    Sim["Simulate Entry with a free bay"] --> Parked
+    Parked --> Exit["Exit scan freezes the fee"]
+    Exit --> Due{"Fee due?"}
+    Due -->|Yes| Pay["PAYMENT_PENDING"]
+    Pay -->|Simulated payment confirmed| Auth["EXIT_AUTHORIZED · bay still occupied"]
+    Due -->|No| Auth
+    Auth -->|Vehicle cleared exit| Complete["COMPLETED · bay released"]
 ```
 
-Double-click **launch.cmd** to start the simulation. Waitress opens the laptop
-website automatically. Use **Open laptop website** to reopen it at any time.
-Leave the panel open and the computer awake.
+1. **Choose the billing mode before entry.** Use Demo to show payment quickly. Use Real-Time for a short free stay.
+2. **Enter.** Scan `CAR001` at entry. In the admin dashboard, select a free bay and choose **Assign Bay**. Alternatively, use **Simulate Entry** with a vehicle and bay to create an assigned session in one step. Avoid doing both for the same car.
+3. **Issue a pass.** Find the open row in the parking sessions table. Choose **Driver PIN → Reveal once** and give the PIN privately to the driver. In **My Parking**, enter the ID and PIN.
+4. **Check out.** Scan the same vehicle at exit or choose **Simulate Exit Scan**. A vehicle awaiting bay assignment cannot check out. A positive balance requires **Pay Now** or an authorized backup confirmation. A zero balance skips payment.
+5. **Clear the exit.** Confirm that the bay remains occupied while the session is `EXIT_AUTHORIZED`. In simulation, select **Vehicle Cleared Exit (Complete Session)**. Check for `COMPLETED`, a free bay and a locked driver pass.
 
-For Cloudflare, Phase 6B.1 displays the QR as soon as Cloudflare provides its address and
-registers the tunnel. You can scan it while the laptop checks connectivity.
-**Ready** means the laptop verified the website. An unexpected HTTP response
-hides the QR until the expected website responds.
-The laptop generates it locally from this launch's private HTTPS invitation.
-You can also use **Copy phone link**. The website QR grants scanner access.
-Keep it private and use **Hide QR** before sharing your screen. Hiding it
-does not revoke access. Select **Stop server** or close the panel to end both
-services. Restart for a fresh invitation if one is exposed.
+Two vehicles cannot hold the same bay concurrently. A vehicle cannot have two open sessions. Entry time, billing cutoff, payment time and exit time record different events. A cancellation has its own timestamp.
 
-If you see **Unverified**, the laptop is still checking DNS or HTTPS. Try the
-QR with phone Wi-Fi off and mobile data enabled. The panel keeps checking.
-If the tunnel stops, use the laptop website or restart for a new tunnel.
-The vehicle QR codes, driver PIN and admin password still work as before.
+## Billing
 
-## Phase 6A console fallback
+In **Live Bays & Hardware Deck**, choose **Billing for new entries** and click **Save billing mode**. SQLite remembers the default. Each session keeps the mode selected at entry, even while awaiting assignment.
 
-Run `.\launch.cmd console` from the project folder for a supervised simulation.
-One console manages Waitress and a temporary Cloudflare Quick Tunnel.
-Keep the laptop awake and the console open. Press **Q** in that window to stop
-both processes. The launcher does not install a background service.
+| Mode | Rule | Example |
+| --- | --- | --- |
+| Demo | 10 real seconds represent one billed hour. RM2 per started hour, minimum RM2. | 10 real minutes cost RM120. |
+| Real-Time | Free below two hours. Charge RM2 at exactly two hours and another RM2 at each full hour thereafter. | 01:59:59 is free, 02:00:00 costs RM2, 03:00:00 costs RM4. |
 
-### First run
+The duration format is hours, minutes and seconds. The exit scan freezes billing. A free checkout displays **FREE** and stores a zero fee, `PAID` settlement flag and no payment timestamp. Exclude zero fees when counting paid transactions. All payments in this project are simulated.
 
-1. Stop any existing parking server and tunnel. Keep the existing local
-   `start.ps1` and `venv` in the project folder. Check that the script points to
-   this project and runs `serve_waitress.py` when called with `-Tunnel`.
-   On a fresh clone without that script, set `ADMIN_PASSWORD` and
-   `FLASK_SECRET_KEY` in the launching environment. Blynk is optional.
-2. Run `cloudflared.exe --version` in PowerShell. If needed, use the
-   [Cloudflare Quick Tunnel instructions](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/).
-   Make the executable available on PATH or set the Windows user environment
-   variable `CLOUDFLARED_EXE` to its full path, without surrounding quotes.
-   Reopen Explorer or sign back in after changing the environment.
-   No new Python packages are needed.
-3. Keep `USE_SERIAL = False`. Run `.\launch.cmd console`. The launcher checks the
-   tunnel origin (default port 5000) and opens the **LAPTOP READY** link on a
-   separate 127.0.0.1 port. Both listeners use one parking runtime and database.
-   The browser removes the invitation after setting a cookie. Use the laptop
-   link on this laptop only. Keep the whole console private.
-4. The launcher checks the temporary Cloudflare hostname over HTTPS without
-   sending the invitation. After **PHONE READY**, open the complete private
-   HTTPS link once in each phone browser. Use that same browser for `/scan`,
-   `/my-parking` and `/admin`. Existing passwords and PINs still apply.
-   The phone and laptop invitations are separate and change on every launch.
-5. Press **Q** when finished. The laptop keeps working if the tunnel stops.
-   Closing the server ends both services.
+## Forecasting
 
-The full link grants scanner access. Share it only with trusted demo operators.
-Keep it out of screenshots, reports and public messages. The link works for the
-duration of this launch. Stop the launcher immediately if it leaks.
-This is temporary demo access, not production authentication. The launcher
-refuses serial hardware mode. For local-only use, run `.\start.ps1` as before.
+The live application loads `parking_model.pkl`. Its Random Forest regressor predicts the change in occupancy rate. The application adds that change to the current rate, limits the result to 0–100% and displays it in bays. A fractional value such as 2.55 represents an estimate. The separate classifier estimates the probability of at least 80% occupancy at the target time. In a four-bay lot, only 4/4 reaches that threshold.
 
-### Troubleshooting
+**The forecast is advisory.** A high-risk label does not close a gate, reserve a bay or authorize payment.
 
-- Port unavailable means another process may be listening. Stop the old server
-  first. The launcher never terminates an unrelated server.
-- A PowerShell policy error means the local script could not run. Follow the
-  machine's script policy. The launcher does not override it.
-- For DNS_PROBE_FINISHED_NXDOMAIN, close old tabs and use this run's laptop link.
-  The launcher retries DNS and HTTPS checks automatically. If **PHONE UNVERIFIED**
-  appears after repeated DNS failures, try the current HTTPS invitation on
-  mobile data with phone Wi-Fi off. If both networks fail, press Q and relaunch.
-  Avoid sharing private links in screenshots or diagnostic output.
-- If registration times out, check Internet access and whether an existing
-  cloudflared config conflicts with Quick Tunnels. Leave managed tunnel
-  settings intact.
-- A 403 on the bare address is expected before opening the invitation.
-  Reopen the full invitation in that same browser.
-- Run `.\venv\Scripts\python.exe -m unittest discover -s tests -p test_launcher.py -v`
-  for isolated checks. The Windows-only smoke test uses a temporary script.
+### How a forecast earns a score
 
-## Run the application
-
-From the project root, with the virtual environment installed and required environment variables set:
-
-```powershell
-.\venv\Scripts\python.exe .\serve_waitress.py
+```mermaid
+flowchart TD
+    Sample["Record occupancy and source"] --> Features["Build five model inputs"]
+    Features --> Model["Predict occupancy and probability of full occupancy"]
+    Model --> Log["PENDING · target in 30 real minutes"]
+    Log --> Match{"Same source observed within 30 seconds of target?"}
+    Match -->|Yes| Score["MATCHED · compare forecast and observation"]
+    Match -->|No| Skip["MISSING · exclude from scores"]
+    Score --> Metrics["Update prediction log and baseline comparison"]
 ```
 
-The baseline `serve_waitress.py` reads:
+The five inputs are current occupancy rate, change over 30 minutes, hour of day, weekday and weekend flag. The model limits the change and hour inputs to its training bounds. An hour warning means the model used a boundary value. An overnight forecast based on daytime training has limited support.
 
-- `HOST` (defaults to `parking_system.FLASK_HOST`, which is `127.0.0.1`)
-- `PORT` (defaults to `5000`)
-- `WAITRESS_THREADS` (defaults to `8`)
+The forecast worker samples about every 15 seconds. SQLite keeps roughly seven days of observations per active source. Simulation and serial history stay separate. The **History** label describes the input data.
 
-Open the local address printed by Waitress, normally:
+| Label | Meaning |
+| --- | --- |
+| WARMING UP | No suitable sample yet. The change input defaults to zero. |
+| ESTIMATED | An observation from 20 minutes to under 29 minutes 30 seconds ago is scaled to a 30-minute interval. |
+| READY | An observation falls within 30 seconds of 30 minutes ago. |
+| UNAVAILABLE | Storage or sensor data is unavailable. Check database access or serial synchronization. |
 
-```text
-http://127.0.0.1:5000
-```
+**Clock for AI Test** overrides the hour feature. The billing selector controls fees. Neither advances the observation clock.
 
-Stop the server with `Ctrl+C`.
+The evaluator runs about every 30 seconds and waits until 30 seconds past the target before selecting the nearest eligible observation. Earlier samples win ties. Leave the server awake for about **31 real minutes** for the first matched results. Older forecasts without a verified source remain `LEGACY`. Downtime can leave gaps.
 
-The local `start.ps1` used during development is intentionally ignored by Git because it may contain local settings. It is not part of a fresh clone; use the direct command above or create a secure local startup script that reads secrets from environment variables.
+- **AI Forecast Trend** shows up to 12 recent snapshots or matched pairs. In the matched view, green is observed occupancy at the target and gold is the forecast.
+- **Admin → AI Prediction Log** summarizes up to 100 recently resolved forecasts for the current source. The newest rows may still be pending. Only matched pairs contribute scores.
+- **MAE** measures average absolute error in bays. **Baseline MAE** assumes occupancy stays unchanged. **RMSE** gives larger misses more weight. **Brier score** measures squared error in the probability of full occupancy. Lower is better. A dash means no score is available.
 
-## AI models and training
+### Thirty-second classroom replay
 
-The application loads the primary model from `parking_model.pkl`. The Stage-2 bundle contains a regressor and classifier, uses five input features, and forecasts 30 minutes ahead:
+Choose **Admin → AI Forecast Demo** and press **Start AI Demo**. The model uses a scripted half-hour of history and makes one forecast at simulated 13:00. The green line then follows simulated occupancy while the dashed gold line holds the forecast for 13:30.
 
-1. `occ_rate_now`
-2. `occ_change_30m`
-3. `hour_of_day`
-4. `day_of_week`
-5. `is_weekend`
-
-The classifier estimates the probability that occupancy reaches the configured 80% full threshold. The regressor predicts an occupancy change, which is combined with current occupancy and bounded to the valid range.
-
-### Primary model
-
-`train_ai.py` reads `dataset.csv` and writes `parking_model.pkl`:
-
-```powershell
-.\venv\Scripts\python.exe .\train_ai.py
-```
-
-Training requires the dataset columns `SystemCodeNumber`, `Capacity`, `Occupancy`, and `LastUpdated`. The script uses a chronological train/test split and requires both classes in the training and test partitions. Training overwrites the primary model file, so back it up before intentionally retraining.
-
-### Synthetic four-bay model
-
-`generate_synthetic_train_ai.py` creates `synthetic_parking_4bay.csv` and writes the separate `parking_model_synthetic.pkl` file:
-
-```powershell
-.\venv\Scripts\python.exe .\generate_synthetic_train_ai.py
-```
-
-**Synthetic data is simulated, not measured from a real parking site.** Metrics from this model describe its synthetic test data only and must not be presented as real-world performance. This script writes a separate model file and does not overwrite `parking_model.pkl`.
-
-### Compare models
-
-```powershell
-.\venv\Scripts\python.exe .\compare_parking_ai_models.py
-```
-
-The comparison evaluates both models on the same chronological test rows from `synthetic_parking_4bay.csv`. The test set is synthetic, so the results are not real-world validation.
-
-Do not retrain or replace the supplied model files unless you intend to regenerate and validate them. Keep a backup of the existing models before training.
-
-## ESP32 and hardware integration
-
-The ESP32 firmware is developed separately by a teammate and is expected to be supplied as an `.ino` file. It is **not currently included** in this repository. Once the team agrees that the firmware is ready to share, add it under the planned `firmware/` directory and document its board target, pin assignments, serial message format, and build/upload instructions.
-
-The Python application currently has serial mode disabled by default. Before setting `USE_SERIAL = True`:
-
-1. Obtain the matching firmware source and confirm the exact pin assignments and protocol with its author.
-2. Confirm the correct COM port in Windows Device Manager.
-3. Confirm the baud rate and message format match the Python parser.
-4. Test sensors and gate outputs safely with the physical mechanism secured.
-5. Keep software simulation available for testing without hardware.
-
-Do not assume that firmware pin mappings or electrical behavior are defined by this Python repository alone.
-
-## Blynk integration
-
-The application reads its Blynk device token from the `BLYNK_TOKEN` environment variable. Configure the Blynk template, datastreams, device, and firmware consistently with the application. Keep the token private. If the ESP32 firmware also connects to Blynk, coordinate token ownership and connection responsibilities so two clients do not unintentionally use the same device token at the same time.
-
-## Database and local files
-
-The application creates/uses `parking.db` in the project directory. SQLite database files and journal/WAL files are intentionally ignored by Git because they contain local runtime state. Back up the database before testing migrations or making schema changes. `parking_backup.db` is also a local backup name and is not tracked.
-
-Do not commit a live database containing vehicle/session information. Use synthetic or sanitized data when sharing examples.
-
-## Phase 5B occupancy history
-
-Back up your local database before first startup. Initialization adds the SQLite
-`occupancy_history` table. Every forecast cycle (about 15 seconds), the app stores
-a source, timestamp and occupied bay count. It prunes observations older than seven
-days for the active source. Simulation and serial observations stay separate.
-Recent samples survive restarts. Accelerated billing and the simulated hour do
-not advance this clock.
-
-The public and admin status responses expose `ai_history_status`. The dashboard
-shows how the model's occupancy-change input was obtained.
-
-- **WARMING UP** uses zero change while there is no suitable observation.
-- **ESTIMATED** uses an observation aged 20 minutes to under 29 minutes 30 seconds.
-- **READY** uses an observation within 30 seconds of 30 minutes ago.
-- **UNAVAILABLE** indicates a database error or missing or stale sensor data.
-  Simulation falls back to zero change on storage errors. Serial forecasts wait
-  for accessible history storage and a synchronized sensor update within five seconds.
-
-The closest eligible sample to 30 minutes ago wins. The app divides the change in
-occupied bays by four, scales it to 30 minutes using elapsed seconds, and applies
-the loaded model's input bounds. Readiness describes data availability, not
-forecast accuracy. Both original model files remain unchanged.
-
-## Phase 5C forecast evaluation
-
-Stop the server and back up parking.db before the first launch. Startup adds
-evaluation columns and indexes to ai_predictions. Previous rows keep their
-original values and receive LEGACY status because their observation source
-cannot be verified. The public trend starts with fresh records for the active
-source. Phase 5B occupancy samples remain available, including those in
-ai_occupancy_history_v1 on installations with an older occupancy_history table.
-
-Open **Admin Dashboard → AI Prediction Log**. The newest eight forecasts will
-usually be PENDING. The summary above them shows the latest matched pair and
-up to 100 recently resolved 30-minute forecasts for the active source. The
-authenticated /api/admin/status response includes ai_metrics and ai_summary.
-
-- Each new forecast stores the source, input history status and target time.
-  The target uses elapsed real time, independent of accelerated billing.
-- The evaluator runs about every 30 seconds. It waits until 30 seconds after
-  the target, then finds the closest same-source sample within 30 seconds
-  either side. Earlier samples win ties. Allow about 31 minutes for first results.
-- MATCHED rows store the observation time and occupancy. MISSING means no
-  suitable sample survived, for example after downtime. These rows are excluded
-  from error calculations. The evaluator handles up to 500 due rows per cycle.
-- MAE is average absolute error in bays. Compare it with the unchanged baseline
-  using the original bay count as the forecast. RMSE weights large errors more.
-  Brier score averages squared probability errors for reaching at least 80%
-  occupancy (four of four bays). Smaller values are better for all three scores.
-- Metrics include warm-up and simulated-hour forecasts. Repeated snapshots can
-  overlap. Simulation results describe the demo only. They do not establish
-  real-world accuracy or retrain a model.
-
-## Phase 5D accelerated AI demonstration
-
-Sign in and scroll to **Admin Dashboard → AI Forecast Demo**, above the AI
-Prediction Log. Choose a scenario and click **Start AI Demo**. Each second
-represents one simulated minute. No warm-up or manual vehicle scans are needed.
-
-| Scenario | 12:30 history | 13:00 initial | 13:30 simulated outcome |
-|---|---:|---:|---:|
+| Scenario | 12:30 history | 13:00 start | 13:30 outcome |
+| --- | ---: | ---: | ---: |
 | Filling up | 1 | 2 | 4 |
 | Clearing out | 4 | 3 | 0 |
 | Steady demand | 2 | 2 | 2 |
 
-The loaded model gets the initial occupancy, change since 12:30, 13:00 and
-the server's current weekday/weekend features. Normal model bounds still apply.
-The server freezes one forecast before replaying the scripted counts in
-five-minute steps. At 13:30 the absolute error is the difference in bays
-between that forecast and the simulated final count, ignoring the sign.
-This illustrates the method. It cannot establish real-world model accuracy.
+Each second advances one simulated minute. The final absolute error compares the prediction with the scripted outcome. **Stop AI Demo** freezes an unfinished run without scoring it. **Reset AI Demo** clears the replay. The replay is shared by administrators in the running process and stays separate from normal evaluation, billing, gates and Blynk.
 
-**Stop AI Demo** freezes an unfinished run without scoring it. **Start AI Demo**
-starts a fresh run. **Reset AI Demo** clears the replay only. One in-memory
-run is shared by admins on the same Waitress process. Refreshing retrieves
-the current run. Restarting the server clears it. The controls use the existing
-admin session and CSRF protection. The normal forecast worker continues in
-parallel. Demo observations and scores never enter the public chart, Phase 5C
-metrics, billing, hardware controls or Blynk. No model files are written.
+### What the benchmarks show
 
-## Phase 5E forecast visualisation
+The [Phase 5F report](PHASE5F.md) records two different results. On the historical holdout, the primary model reduced MAE from 3.6505 to 1.3717 percentage points. On the original synthetic four-bay holdout, unchanged occupancy scored **0.2892 bays**, the synthetic model **0.3738 bays** and the primary model **0.3835 bays**. The datasets and units differ. Neither experiment establishes accuracy at the physical site.
 
-In **Admin Dashboard → AI Forecast Demo**, the gold dashed line marks the
-fixed prediction for 13:30. The green line shows the simulated count so far.
-The four animated bays illustrate the count only. They do not identify real
-vehicles or bays. Reset clears this replay. The final absolute error is green
-through 0.5 bays, amber above 0.5 through 1 bay, and red above 1 bay. These
-colours are presentation guides, separate from full-occupancy risk.
+See the [Phase 5A benchmark](PHASE5A.md) for comparison details. Repeated predictions can overlap. Collect independent observations from the target site before claiming a performance improvement.
 
-**AI Prediction Log** shows four scores and compares AI MAE against holding
-occupancy unchanged. A dash means no score is available yet. Only normal
-matched forecasts enter these scores. The demo remains independent.
+| Tool | Data and effect |
+| --- | --- |
+| [validate_phase5f.py](validate_phase5f.py) | Runs model comparisons or reads a local evaluation window. |
+| [benchmark_phase5a.py](benchmark_phase5a.py) | Compares the supplied bundles and baseline. |
+| [train_candidate_5a.py](train_candidate_5a.py) | Writes a separate synthetic experiment under the user's home directory. No deployment. |
+| [train_ai.py](train_ai.py) | Trains from `dataset.csv` and overwrites `parking_model.pkl`. |
+| [generate_synthetic_train_ai.py](generate_synthetic_train_ai.py) | Regenerates `synthetic_parking_4bay.csv` and `parking_model_synthetic.pkl`. |
+| [compare_parking_ai_models.py](compare_parking_ai_models.py) | Evaluates both bundles on the same synthetic test rows. |
 
-On the public **AI Forecast Trend**, select **Recent forecasts** for the
-latest 12 snapshots, or **Matched results** for the latest 12 matched pairs
-from the active source. In the second view, green is the observation at the
-forecast target and gold is the prediction. Hover or tap for the absolute
-error. The time axis uses forecast issue times, with equal spacing per record.
-Both views use a fixed 0–4 bay scale. Chart MAE covers the displayed pairs,
-while the admin cards use the Phase 5C window of up to 100 resolved rows.
-Startup adds a SQLite index for matched rows without altering saved results.
+Normal startup needs no training. Back up the supplied files before running any script that overwrites them.
 
-## Phase 5F validation
+## Access and data protection
 
-See [the validation report](PHASE5F.md) for model comparisons, overnight
-limitations, a reproducible simulation and read-only dashboard checks.
-Run the full benchmark with the trusted project bundles or select the second
-command to check only the local simulation scores.
+- **Invitation.** A phone invitation grants access to the scanner. Any invited browser can initiate a vehicle scan. Restrict invitations to trusted participants. The prototype has no independent scanner login. Keep the admin browser private.
+- **Administrator.** Five failed password attempts from one resolved client IP within five minutes trigger a five-minute cooldown. Clients sharing an IP can share this limit. The in-memory limiter resets on restart. Admin authorization expires 30 minutes after login, even if polling continues. Log out when done.
+- **Driver.** A PIN belongs to one session. Five consecutive failed PIN attempts block verification for that ticket for five minutes. Unlocking grants up to 30 minutes of access. **Lock pass** clears the current browser grant. **Replace PIN** revokes previous grants for that ticket. Completion and cancellation end access.
+- **Server.** State-changing POST requests require CSRF validation. Signed sessions depend on the private Flask key. Keep the backend bound to loopback. Trust forwarded headers only behind a configured proxy. The launcher uses distinct phone and local access cookies.
+- **Scope.** Payment confirmations simulate settlement. Keep real payment credentials and physical barrier controls outside this demonstration.
 
-```powershell
-.\venv\Scripts\python.exe .\validate_phase5f.py
-.\venv\Scripts\python.exe .\validate_phase5f.py --db .\parking.db --source simulation
-```
+### Database and recovery
 
-## Validation commands
+The application creates `parking.db` locally. It stores sessions, driver tickets, billing settings, observations and AI predictions. On restart, check the dashboard for unfinished transactions. Reconcile a restored unassigned entry before processing another vehicle.
 
-Compile the main Python scripts without starting the server or connecting to hardware:
+Back up the database before upgrades. Startup can add tables and columns. Older sessions without a stored billing mode inherit the original `DEMO_TIME_SCALE` setting on migration. An incompatible legacy `occupancy_history` table is preserved and the application uses `ai_occupancy_history_v1` for new observations.
 
-```powershell
-.\venv\Scripts\python.exe -m py_compile .\parking_system.py .\serve_waitress.py .\train_ai.py .\generate_synthetic_train_ai.py .\compare_parking_ai_models.py
-```
-
-Check installed dependency consistency:
-
-```powershell
-.\venv\Scripts\python.exe -m pip check
-```
-Run the automated baseline, parking transaction, concurrency, restart recovery, API and administrator authentication tests:
-
-```powershell
-.\venv\Scripts\python.exe -m unittest discover -s tests -v
-```
-
-These tests use temporary SQLite databases and mock external service and hardware calls where needed.
-
-Load-test the two existing model bundles and perform a sample prediction using the project's five model features:
+Stop the panel first. From the project directory, create an integrity-checked snapshot outside the repository.
 
 ```powershell
 @'
-import joblib
-import numpy as np
+import sqlite3
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
 
-features = np.array([[0.50, 0.05, 12.0, 2, 0]])
-for filename in ("parking_model.pkl", "parking_model_synthetic.pkl"):
-    bundle = joblib.load(filename)
-    print(filename)
-    print("regression:", bundle["regressor"].predict(features))
-    print("class probabilities:", bundle["classifier"].predict_proba(features))
+folder = Path.home() / "SmartParking_Backups"
+folder.mkdir(exist_ok=True)
+target = folder / datetime.now().strftime("parking_%Y%m%d_%H%M%S_%f.db")
+with closing(sqlite3.connect("file:parking.db?mode=ro", uri=True)) as src:
+    with closing(sqlite3.connect(target)) as dst:
+        src.backup(dst)
+        if dst.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise RuntimeError("Backup failed integrity check")
+print("Verified backup", target)
 '@ | .\venv\Scripts\python.exe -
 ```
 
-These checks do not replace end-to-end testing of the browser interface, database workflows, Blynk, serial communication, or physical gates. The original baseline did not include automated tests; Phase 2 and Phase 3A–3D.2, 3D.4 and 3E add them.
+Keep backups private and store secrets separately. To test recovery, restore a copy into an isolated project folder with the same software version. Avoid overwriting a live database or mixing it with another snapshot's WAL or SHM files.
 
-## Current limitations and planned work
+## Blynk and ESP32
 
-- Expand test coverage for AI feature preparation, hardware command acknowledgements and additional parking-session edge cases. Phase 3A–3C covers competing payments, restart recovery, existing API access controls and administrative action feedback.
-- Driver payments and the gate scanner remain demonstration workflows: the driver needs an issued PIN, but the scanner still lacks independent authorization. Do not expose these workflows publicly or connect real payment services without reviewing authorization and deployment security.
-- Add the teammate-maintained ESP32 `.ino` firmware and a versioned hardware protocol document.
-- Document and validate the full Blynk datastream/pin mapping against the final firmware.
-- Validate AI forecasting on real observations from the target four-bay parking site before making real-world accuracy claims.
-- Review authentication, session/payment endpoints, gate-command authorization, secret management, and reverse-proxy deployment before any public deployment.
-- Improve setup documentation and add a sanitized example environment file if the required configuration variables are finalized.
+Blynk is optional. Set `BLYNK_TOKEN` locally and confirm the device region in `parking_system.py`. The Python application uses these virtual pins.
 
-## Contributing and safe changes
+| Pins | Purpose |
+| --- | --- |
+| V0, V1–V4 | Free space count and individual bay states |
+| V5, V6 | Entry and exit gate states |
+| V7 | Forecast risk and probability when available |
+| V8–V10 | Checkout vehicle, duration, fee or settlement status |
+| V11 | Backup payment switch. The worker waits for zero before accepting a rising edge during a pending checkout. |
+| V12, V13 | Optional forecast text and probability when `ENABLE_EXTRA_AI_PINS` is enabled |
 
-- Work on a feature branch rather than directly on the baseline branch.
-- Do not commit credentials, private keys, live databases, local backups, or personal parking records.
-- Back up model and database files before training or schema changes.
-- Keep the primary and synthetic model files separate.
-- Clearly label simulated datasets and metrics.
-- Test software simulation before connecting physical hardware.
+The teammate-maintained ESP32 firmware is separate. The desktop launcher requires simulation. The Python serial defaults are `COM4`, `115200` baud and `IR_ACTIVE_LEVEL = 1`. Confirm the actual port, wiring, sensor polarity, packet format, gate commands and acknowledgements with the firmware author. Validate sensors and fail-safe behavior with the mechanism secured before any physical gate test. Review scanner authorization before enabling hardware access.
+
+## Tests
+
+Run from the project root with both requirements files installed. The Windows Phase 6C.3 validation run passed **204 tests**. This is a recorded result for that revision. Windows-specific checks may be skipped on other platforms.
+
+```powershell
+.\venv\Scripts\python.exe -m pip check
+.\venv\Scripts\python.exe -m unittest discover -s tests -q
+```
+
+To review existing simulation scores, run the first command. For the full offline model benchmark, run the second.
+
+```powershell
+.\venv\Scripts\python.exe .\validate_phase5f.py --db .\parking.db --source simulation
+.\venv\Scripts\python.exe .\validate_phase5f.py
+```
+
+Before a demonstration, check a paid Demo stay and a free Real-Time stay. Confirm the scanner opens on the phone, the bay remains occupied until clearance and the driver pass locks afterward. Press **Stop server** and refresh both browsers to verify shutdown.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Missing panel packages | Install both requirements files in the same `venv` used by `launch.cmd`. |
+| Laptop works but phone fails | Read the active provider and footer. Scan the current QR again after every restart or provider switch. The laptop loopback address works only on the laptop. |
+| ngrok falls back to Cloudflare | Check `ngrok version`, `ngrok config check`, port 4040, account limits and the safe error code in the footer. Close a standalone agent for this project and choose **Use ngrok**. |
+| Cloudflare shows Unverified | The panel displays a QR after registration while DNS and HTTPS checks continue. Try mobile data. Ready reflects the laptop's check and cannot guarantee phone connectivity. |
+| Scanner camera unavailable | Open the HTTPS invitation in the phone browser, allow camera access and check that the QR decoder can load. The scanner uses native detection or jsQR from a CDN. |
+| No charge or unexpectedly large fee | Check the mode on the specific session. Changing the default affects future entries only. |
+| Prediction rows stay pending | Keep the server awake through the target time. Check matched counts rather than expecting the newest rows to have results. |
+| Panel remains on Stopping | Let shutdown finish before relaunching. Check the specific parking processes in Task Manager. Avoid ending unrelated Python or tunnel processes. |
+
+When sharing diagnostics, hide the QR and remove invitation URLs, PINs, credentials and identifying parking records.
