@@ -55,8 +55,8 @@ void upload(const String &packet) {
   String prefix = nonce + ":" + client + ":";
   String mac = signMessage("request:" + prefix + packet);
   if (mac.length() != 64 || millis()-start > 700 || !http.begin(SERVER_URL)) return;
-  const char *headers[] = {"X-Signature"};
-  http.collectHeaders(headers, 1);
+  const char *headers[] = {"X-Signature", "X-LCD", "X-LCD-Signature"};
+  http.collectHeaders(headers, 3);
   http.addHeader("Content-Type", "text/plain");
   http.addHeader("X-Nonce", nonce);
   http.addHeader("X-Client", client);
@@ -64,12 +64,25 @@ void upload(const String &packet) {
   code = http.POST(packet);
   if (code == 200) {
     String reply = http.getString();
+    String display = http.header("X-LCD");
     String expected = signMessage("reply:" + prefix + reply);
     if (expected.length() == 64 && expected == http.header("X-Signature")
         && millis()-start < 1000 && !Serial2.available()
         && (reply == "C:IN_OK" || reply == "PAY:OK" || reply == "C:IN_OK\nPAY:OK")) {
       Serial2.print(reply + "\n");
       Serial.println("To Nios: " + reply);
+    }
+    // A separate signed display channel cannot inject gate instructions.
+    bool valid = display.length() == 3 && display.startsWith("L:") &&
+                 display[2] && strchr("IWZPTE", display[2]);
+    if (display.length() == 11 && display.startsWith("L:F")) {
+      valid = true;
+      for (int i=3; i<11; ++i) valid &= display[i] >= '0' && display[i] <= '9';
+    }
+    if (valid && millis()-start < 1000 && !Serial2.available()) {
+      String sig = signMessage("lcd:" + prefix + display);
+      if (sig.length() == 64 && sig == http.header("X-LCD-Signature"))
+        Serial2.print(display + "\n");
     }
   } else {
     Serial.printf("Upload failed: %d\n", code);
