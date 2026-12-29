@@ -1104,16 +1104,47 @@ def sync_all_to_blynk(extra_updates=None, log_pred=False, wait=False, wait_timeo
                 _sync_cond.wait(timeout=remaining)
 
 # ==================== SERIAL TO ESP32 (THREAD-SAFE) ====================
+def serial_status():
+    if not USE_SERIAL:
+        return "Simulation"
+    if not ser or not ser.is_open:
+        return "Disconnected"
+    last = state["last_sensor_at"]
+    if last is None:
+        return "Waiting"
+    if not state["hw_synced"] or time.monotonic() - last > 5:
+        return "Stale"
+    return "Synced"
+
+
+def invalidate_sensors():
+    with lock:
+        state.update(hw_synced=False, prev_ir1=None, prev_ir2=None,
+                     entry_scan_requested=False, exit_scan_requested=False)
+
+
+@app.before_request
+def guard_hardware():
+    if USE_SERIAL and request.method == "POST":
+        if request.endpoint in {"confirm_pay", "api_driver_payment",
+                                "resend_exit_cmd_route", "assign_pending_bay", "manual_complete_exit"}:
+            if serial_status() != "Synced":
+                return jsonify(error="Waiting for fresh hardware readings."), 503
+
+
 def send_to_esp32(line: str):
     msg = line.strip()
     if not msg:
         return
     with ser_lock:
+        if USE_SERIAL and serial_status() != "Synced":
+            return False
         if ser and ser.is_open:
             try:
                 ser.write((msg + "\n").encode("utf-8"))
                 print(f"[ESP32 TX] {msg}")
             except Exception as e:
+                invalidate_sensors()
                 print(f"[SERIAL] Write failed: {e}")
         else:
             print(f"[SIM ESP32 TX] {msg}")
@@ -1718,6 +1749,8 @@ def parse_serial_line(raw: str):
     if not line:
         return
 
+    if USE_SERIAL and not line.startswith(("P:", "S:")) and serial_status() != "Synced":
+        return
     if line == "PAY:BTN":
         complete_payment(source="Blynk (via ESP32)")
         return
@@ -1764,7 +1797,7 @@ def parse_serial_line(raw: str):
     reported_free = None
     try:
         if is_p:
-            if len(parts) < 9:
+            if len(parts) != 9:
                 print(f"[SERIAL] Short P: packet ignored: {line}")
                 return
             ir1_raw, ir2_raw = int(parts[0]), int(parts[1])
@@ -1779,7 +1812,7 @@ def parse_serial_line(raw: str):
                 free_mismatch = True
                 print(f"[WARN] FREE={reported_free} disagrees with bays={new_bays}; using bay-derived free={derived_free}")
         else:
-            if len(parts) < 6:
+            if len(parts) != 6:
                 print(f"[SERIAL] Short S: packet ignored: {line}")
                 return
             ir1_raw, ir2_raw = int(parts[0]), int(parts[1])
@@ -1955,15 +1988,30 @@ def blynk_poll_loop():
         time.sleep(BLYNK_POLL_INTERVAL)
 
 def serial_read_loop():
-    while True:
-        if ser and ser.is_open:
+    # Discard incomplete lines on timeout, including the next fragment.
+    partial = False
+    try:
+        while ser and ser.is_open:
+            if serial_status() == "Stale" and state["hw_synced"]:
+                invalidate_sensors()
+            raw = ser.readline(256)
+            if not raw:
+                continue
+            discard = partial
+            partial = not raw.endswith(b"\n")
+            if partial or discard:
+                continue
             try:
-                raw = ser.readline().decode("utf-8", errors="ignore").strip()
-                if raw:
-                    parse_serial_line(raw)
-            except Exception as e:
-                print(f"[SERIAL] Read warning: {e}")
-        time.sleep(0.05)
+                parse_serial_line(raw.decode("ascii").strip())
+            except UnicodeDecodeError:
+                continue
+    except Exception:
+        app.logger.exception("Serial reader stopped")
+    finally:
+        invalidate_sensors()
+        if ser:
+            ser.close()
+
 
 # ==================== FLASK ADMIN DASHBOARD ====================
 LAMBO_SVG_HTML = r"""<svg class="car-svg svj-svg" viewBox="0 0 100 200" role="img" aria-label="Orange Lamborghini SVJ-style sports car illustration">
@@ -2516,7 +2564,7 @@ HTML = """
         {% set _r = (state.ai_risk or '')|upper %}
         <span id="risk-pill" class="pill {{ 'pill-risk-high' if ('HIGH' in _r or 'FULL' in _r) else ('pill-risk-med' if ('MED' in _r or 'MOD' in _r) else ('pill-risk-low' if 'LOW' in _r else '')) }}"><span class="pill-dot"></span>AI: {{ state.ai_risk }}</span>
         <span id="mode-pill" class="pill pill-gold">New entries · {{ "DEMO (10s = 1hr)" if demo else "REAL TIME" }}</span>
-        <span id="serial-pill" class="pill">Serial: {{ "LIVE" if use_serial else "SIM" }}</span>
+        <span id="serial-pill" class="pill">Serial: {{ state.serial_status if use_serial else "SIM" }}</span>
       </div>
     </section>
 
@@ -3587,7 +3635,7 @@ HTML = """
       flashText(document.getElementById("last-event"), st.last_event || "");
       setPill(document.getElementById("risk-pill"), riskCls(st.ai_risk), "AI: " + (st.ai_risk || "-"));
       document.getElementById("mode-pill").textContent = "New entries · " + (data.demo ? "DEMO (10s = 1hr)" : "REAL TIME");
-      document.getElementById("serial-pill").textContent = "Serial: " + (useSerial ? "LIVE" : "SIM");
+      document.getElementById("serial-pill").textContent = "Serial: " + (useSerial ? st.serial_status : "SIM");
       document.getElementById("warn-hw-sync").classList.toggle("hidden", !(useSerial && !st.hw_synced));
       document.getElementById("warn-hw-mismatch").classList.toggle("hidden", !st.hw_free_mismatch);
       if (st.hw_free_mismatch) {
@@ -4843,6 +4891,13 @@ DRIVER_HOME_HTML = """
         }
       ];
 
+      if (!d.hardware_synced) {
+        mascotMessages = [{mood:"alert", tag:"OFFLINE", title:"Sensor data unavailable",
+          message:"Bay graphics show the last known state. Wait for fresh readings."}];
+      } else if (d.serial_status === "Simulation") {
+        mascotMessages[mascotMessages.length - 1] = {mood:"tech", tag:"SIM",
+          title:"Simulation Mode", message:"Occupancy comes from the simulation controls."};
+      }
       renderMascotDots();
       if (!mascotHasInteracted) {
         mascotMessageIndex = 0;
@@ -5347,9 +5402,9 @@ DRIVER_HOME_HTML = """
           });
           lastBayStates = baysArr.slice();
         }
-        setTextFlash("free", d.free_slots + " / 4");
-        setTextFlash("occupied", d.occupied + " / 4");
-        setTextFlash("hardware", d.hardware_synced ? "Online" : "Simulation / waiting");
+        setTextFlash("free", d.hardware_synced ? d.free_slots + " / 4" : "Unknown");
+        setTextFlash("occupied", d.hardware_synced ? d.occupied + " / 4" : "Unknown");
+        setTextFlash("hardware", d.serial_status || "Waiting");
         setTextFlash("forecast", (d.pred_bays == null || d.pred_occ_pct == null)
           ? "Not available"
           : Number(d.pred_bays).toFixed(2) + " / 4 (" + Number(d.pred_occ_pct).toFixed(1) + "%)");
@@ -6646,7 +6701,8 @@ def api_status():
             "bays": bays,
             "occupied": bays.count(1),
             "free_slots": bays.count(0),
-            "hardware_synced": bool(state["hw_synced"]),
+            "hardware_synced": serial_status() == "Synced" if USE_SERIAL else True,
+            "serial_status": serial_status(),
             "ai_risk": state["ai_risk"],
             "pred_occ_pct": state["pred_occ_pct"],
             "pred_bays": state["pred_bays"],
@@ -7111,7 +7167,8 @@ def build_admin_state_snapshot():
         return {
             "bays": bays,
             "free_slots": bays.count(0),
-            "hw_synced": state["hw_synced"],
+            "hw_synced": serial_status() == "Synced" if USE_SERIAL else True,
+            "serial_status": serial_status(),
             "hw_free_mismatch": state["hw_free_mismatch"],
             "hw_free_reported": state["hw_free_reported"],
             "gate_in": state["gate_in"],
@@ -7269,6 +7326,10 @@ def scan_vehicle(gate):
             )
         if not scan_ready:
             return ("No vehicle is currently detected at this gate.", 409)
+        if not session.get("is_admin"):
+            return "Hardware scanning requires admin login.", 403
+        if serial_status() != "Synced":
+            return "Waiting for fresh hardware readings.", 503
 
     if gate == "entry":
         if not handle_hardware_entry_scan(vehicle_id):
@@ -7464,7 +7525,7 @@ def start_runtime():
         if USE_SERIAL:
             import serial
             step_started = time.perf_counter()
-            ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=0.1)
+            ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=0.1, write_timeout=1)
             # Let the controller reset after opening its serial port.
             time.sleep(1.0)
             threading.Thread(target=serial_read_loop, daemon=True, name="serial-reader").start()
