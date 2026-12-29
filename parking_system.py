@@ -313,6 +313,12 @@ def init_db():
             )
         """)
 
+        conn.execute("""CREATE TABLE IF NOT EXISTS admin_recovery_log (
+            id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, vehicle TEXT NOT NULL,
+            happened_at TEXT NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL,
+            previous_state TEXT NOT NULL, old_bay INTEGER, new_bay INTEGER, prior_fee REAL
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS recovery_by_session ON admin_recovery_log(session_id, id)")
         # Keep PIN material out of parking_sessions and dashboard snapshots.
         conn.execute("""CREATE TABLE IF NOT EXISTS driver_passes (
             session_id INTEGER PRIMARY KEY REFERENCES parking_sessions(session_id) ON DELETE CASCADE,
@@ -1274,6 +1280,8 @@ def assign_bay_to_pending_entry(session_id: int, vehicle_id: str, bay_num: int, 
 
         conn = get_conn()
         try:
+            if source == "Flask Manual":
+                audit_recovery(conn, session_id, "Assign bay", target=bay_num)
             cur = conn.execute(
                 """UPDATE parking_sessions
                    SET bay_number=?
@@ -1317,47 +1325,147 @@ def assign_bay_to_pending_entry(session_id: int, vehicle_id: str, bay_num: int, 
         refresh_ai_async()
     return assigned
 
-def cancel_pending_entry(source="Flask Manual Cancel", expected_session_id=None) -> bool:
-    cancelled = False
-    with entry_lock:
-        with lock:
-            pe = dict(state["pending_entry"]) if state["pending_entry"] else None
-        if not pe:
-            return False
-        if expected_session_id is not None and pe["session_id"] != expected_session_id:
-            return False
+CANCEL_REASONS = ("Hardware malfunction", "Incorrect QR scan", "Sensor error",
+                  "Vehicle did not enter", "Testing or demonstration", "Other")
 
-        cancel_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+def audit_recovery(conn, sid, action, reason="", target=None):
+    # Capture the pre-action state on the transaction that changes it.
+    conn.execute("""INSERT INTO admin_recovery_log
+        (session_id, vehicle, happened_at, action, reason, previous_state, old_bay, new_bay, prior_fee)
+        SELECT session_id, vehicle_id, ?, ?, ?, session_status, bay_number, ?, parking_fee
+        FROM parking_sessions WHERE session_id=?""",
+        (datetime.now().isoformat(timespec="seconds"), action, reason, target, sid))
+
+
+def recovery_revision(conn, row):
+    last = conn.execute("SELECT max(id) FROM admin_recovery_log WHERE session_id=?",
+                        (row["session_id"],)).fetchone()[0]
+    return "|".join(str(row[k]) for k in ("session_id", "session_status", "payment_status",
+                                           "bay_number", "billing_time")) + "|" + str(last)
+
+
+@app.get("/api/admin/sessions/<int:sid>")
+@admin_required
+def session_details(sid):
+    if not 0 < sid < 2**63:
+        return jsonify(error="Invalid session."), 400
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN")
+        row = conn.execute("SELECT * FROM parking_sessions WHERE session_id=?", (sid,)).fetchone()
+        if not row:
+            return jsonify(error="Session not found."), 404
+        history = [dict(r) for r in conn.execute(
+            "SELECT * FROM admin_recovery_log WHERE session_id=? ORDER BY id DESC", (sid,))]
+        version = recovery_revision(conn, row)
+        taken = {r[0] for r in conn.execute(
+            "SELECT bay_number FROM parking_sessions WHERE session_status IN (?,?,?)", OPEN_STATES)}
+    finally:
+        conn.close()
+    with lock:
+        pe = state["pending_entry"]
+        ready = not USE_SERIAL or serial_status() == "Synced"
+        can_assign = row["bay_number"] is not None or (
+            pe and pe["session_id"] == sid and recovery_allowed(pe))
+        choices = [i for i in range(1, 5) if ready and can_assign and i not in taken
+                   and bool(state["bays"][i-1]) == USE_SERIAL]
+    fields = ("session_id", "vehicle_id", "session_status", "payment_status", "bay_number",
+              "entry_time", "billing_time", "payment_time", "exit_time", "cancelled_at",
+              "parking_fee", "billing_mode")
+    return jsonify(row={k: row[k] for k in fields}, history=history, version=version,
+                   choices=choices, hardware=USE_SERIAL, ready=ready, reasons=CANCEL_REASONS)
+
+
+def recover_unpaid(sid, action, reason, target, revision, pending_only=False):
+    # Serialize Wi-Fi approvals, entry, checkout and sensor state, in that order.
+    with wifi_bridge.bus, entry_lock, exit_checkout_lock, lock:
         conn = get_conn()
         try:
-            cur = conn.execute(
-                """UPDATE parking_sessions
-                   SET session_status='CANCELLED', cancelled_at=?
-                   WHERE session_id=? AND session_status='ACTIVE' AND bay_number IS NULL""",
-                (cancel_str, pe["session_id"]),
-            )
-            if cur.rowcount != 1:
-                conn.rollback()
-                with lock:
-                    state["last_event"] = f"Could not cancel {pe['vehicle_id']}: session already updated."
-                return False
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM parking_sessions WHERE session_id=?", (sid,)).fetchone()
+            if (not row or row["payment_status"] != "UNPAID" or row["payment_time"]
+                    or row["session_status"] not in ("ACTIVE", "PAYMENT_PENDING")):
+                return False, "Only open unpaid sessions can be changed."
+            old = row["bay_number"]
+            checkout = row["session_status"] == "PAYMENT_PENDING"
+            if pending_only:
+                if checkout or old is not None:
+                    return False, "Entry is no longer pending."
+            elif revision != recovery_revision(conn, row):
+                return False, "Session changed. Reopen Manage and check the details."
+            slot = "pending_exit" if checkout else "pending_entry"
+            pending = state[slot]
+            matching = pending and pending["session_id"] == sid
+            if (checkout or old is None) and not matching:
+                return False, "Runtime and session disagree. Verify the server state."
+            if action == "cancel":
+                if reason not in CANCEL_REASONS:
+                    return False, "Select a cancellation reason."
+                audit_recovery(conn, sid, "Cancel session", reason)
+                conn.execute("""UPDATE parking_sessions SET session_status='CANCELLED',
+                    cancelled_at=? WHERE session_id=?""",
+                    (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), sid))
+                message = "Session cancelled. No gate command sent."
+            elif action == "reset" and checkout and old in (1, 2, 3, 4):
+                if USE_SERIAL and (serial_status() != "Synced" or state["gate_out"] or state["ir2"]):
+                    return False, "Wait for fresh sensors, a clear IR2 and a closed exit."
+                audit_recovery(conn, sid, "Reset checkout")
+                conn.execute("""UPDATE parking_sessions SET session_status='ACTIVE',
+                    billing_time=NULL, duration_minutes=NULL, parking_fee=NULL WHERE session_id=?""", (sid,))
+                message = "Checkout reset. Billing continues from original entry."
+            elif action == "bay" and not checkout and target in (1, 2, 3, 4) and target != old:
+                if old is None and not recovery_allowed(pending):
+                    return False, "Automatic detection is still running."
+                if USE_SERIAL and serial_status() != "Synced":
+                    return False, "Wait for fresh sensor data."
+                if bool(state["bays"][target-1]) != USE_SERIAL:
+                    return False, "Verify the selected bay and refresh Manage."
+                audit_recovery(conn, sid, "Assign bay" if old is None else "Correct bay", target=target)
+                conn.execute("UPDATE parking_sessions SET bay_number=? WHERE session_id=?", (target, sid))
+                message = f"Session assigned to Bay {target}."
+            else:
+                return False, "Action unavailable for this session."
             conn.commit()
-        except sqlite3.Error as e:
-            with lock:
-                state["last_event"] = f"Database error cancelling pending entry: {e}"
-            return False
+        except sqlite3.IntegrityError:
+            return False, "Bay or session conflict. Check active vehicles."
+        except sqlite3.Error:
+            return False, "Database update failed. Check the session before retrying."
         finally:
             conn.close()
+        if matching:
+            state[slot] = None
+        if not USE_SERIAL and action != "reset":
+            if old in (1, 2, 3, 4):
+                state["bays"][old-1] = 0
+            if action == "bay":
+                state["bays"][target-1] = 1
+        if USE_SERIAL and action == "cancel" and old and state["bays"][old-1]:
+            message += f" Bay {old} still occupied and unassigned."
+        state.pop("bay_move", None)
+        state["last_event"] = f"{row['vehicle_id']} · {message}"
+    refresh_ai_async()
+    return True, message
 
-        with lock:
-            if state["pending_entry"] and state["pending_entry"]["session_id"] == pe["session_id"]:
-                state["pending_entry"] = None
-            state["last_event"] = f"Pending entry {pe['vehicle_id']} cancelled ({source})."
-            cancelled = True
 
-    if cancelled:
-        refresh_ai_async()
-    return cancelled
+@app.post("/api/admin/sessions/<int:sid>")
+@admin_required
+def manage_session(sid):
+    if not 0 < sid < 2**63 or request.form.get("confirm") != "1":
+        return jsonify(error="Confirm the action and session."), 400
+    ok, message = recover_unpaid(sid, request.form.get("action"), request.form.get("reason"),
+                                 parse_optional_int(request.form.get("bay")), request.form.get("version"))
+    return (jsonify(message=message), 200) if ok else (jsonify(error=message), 409)
+
+
+def cancel_pending_entry(source="Flask Manual Cancel", expected_session_id=None) -> bool:
+    with lock:
+        pe = state["pending_entry"]
+        if not pe or expected_session_id not in (None, pe["session_id"]):
+            return False
+        sid = pe["session_id"]
+    return recover_unpaid(sid, "cancel", "Other", None, None, pending_only=True)[0]
+
 
 def _authorize_gate(sid, vid, bay, free=False):
     """Called under lock after checkout authorization has committed."""
@@ -1601,6 +1709,9 @@ def finalize_exit(source="Simulation Exit Cleared", expected_session_id=None, fo
                     f"Cannot auto-complete exit for {ea['vehicle_id']}: bay is missing. Complete manually."
                 )
                 return False
+            if force_manual and USE_SERIAL and (serial_status() != "Synced" or state["ir2"]
+                    or state["gate_out"] or (ea["bay"] in (1, 2, 3, 4) and state["bays"][ea["bay"]-1])):
+                return False
             state["exit_in_progress"] = True
 
         try:
@@ -1609,6 +1720,8 @@ def finalize_exit(source="Simulation Exit Cleared", expected_session_id=None, fo
 
             conn = get_conn()
             try:
+                if force_manual:
+                    audit_recovery(conn, sid, "Complete exit manually")
                 cur = conn.execute(
                     """UPDATE parking_sessions
                        SET exit_time=?, session_status='COMPLETED'
@@ -2708,11 +2821,7 @@ HTML = """
           {% else %}
           <p class="action-text">Automatic detection · Park in one free bay and wait for three consistent readings.</p>
           {% endif %}
-          <form method="post" action="/cancel_pending_entry">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <input type="hidden" name="session_id" value="{{ state.pending_entry.session_id }}">
-            <button class="btn btn-danger" type="submit">Cancel Pending Entry</button>
-          </form>
+          <button type="button" class="btn btn-secondary" data-manage="{{ state.pending_entry.session_id }}">Manage entry</button>
         </div>
       </section>
       {% endif %}
@@ -2788,10 +2897,11 @@ HTML = """
     </div>
 
     <section class="card anim-in d4">
+      <p id="unclaimed-bays" class="card-meta" role="status"></p>
       <div class="card-head"><h3>SQLite Database: parking_sessions</h3><span class="card-meta" id="sessions-count">Latest {{ rows|length }} rows</span></div>
       <div class="table-wrap">
         <table data-tbl="sessions">
-          <thead><tr><th>ID</th><th>Vehicle</th><th>Bay</th><th>Entry</th><th>Billing Cutoff</th><th>Paid At</th><th>Physical Exit</th><th>Cancelled</th><th>Duration (hh:mm:ss)</th><th>Fee (RM)</th><th>Payment</th><th>Session State</th></tr></thead>
+          <thead><tr><th>ID</th><th>Vehicle</th><th>Bay</th><th>Entry</th><th>Billing Cutoff</th><th>Paid At</th><th>Physical Exit</th><th>Cancelled</th><th>Duration (hh:mm:ss)</th><th>Fee (RM)</th><th>Payment</th><th>Session State</th><th>Actions</th></tr></thead>
           <tbody id="sessions-tbody">
             {% for r in rows %}
             <tr>
@@ -2806,6 +2916,7 @@ HTML = """
               <td>{{ '%.2f'|format(r.parking_fee) if r.parking_fee is not none else '-' }}</td>
               <td>{{ 'FREE' if r.parking_fee == 0 and r.payment_status == 'PAID' else r.payment_status }}</td>
               <td><span class="badge st-{{ r.session_status }}">{{ r.session_status }}</span></td>
+              <td><button class="btn btn-secondary" type="button" data-manage="{{ r.session_id }}">{{ 'Manage' if r.session_status in ['ACTIVE','PAYMENT_PENDING','EXIT_AUTHORIZED'] else 'View' }}</button></td>
             </tr>
             {% endfor %}
           </tbody>
@@ -2940,6 +3051,108 @@ HTML = """
       }
       revealPin.onclick = () => issue("reveal");
       replacePin.onclick = () => issue("replace");
+    });
+    const manager = document.createElement("dialog");
+    manager.style.cssText = "background:#131822;color:#fff;border:1px solid #f5b800;border-radius:16px;padding:22px;width:min(92vw,550px);max-height:85vh;overflow:auto";
+    manager.setAttribute("aria-labelledby", "manage-title");
+    manager.innerHTML = '<div class="card-head"><h3 id="manage-title">Session</h3><button class="btn btn-secondary">Close</button></div><div id="manage-body"></div><p role="status" style="color:#ffd23f;margin-top:12px"></p>';
+    document.body.appendChild(manager);
+    const bodyPanel = manager.querySelector("#manage-body"), notice = manager.querySelector("p");
+    let managerRequest = 0;
+    manager.querySelector("button").onclick = () => manager.close();
+    manager.onclose = () => { ++managerRequest; };
+    function panelItem(parent, tag, text, cls="") {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      el.className = cls;
+      parent.appendChild(el);
+      return el;
+    }
+    document.addEventListener("click", async event => {
+      const trigger = event.target.closest("[data-manage]");
+      if (!trigger || manager.open) return;
+      const id = trigger.dataset.manage, url = "/api/admin/sessions/" + id;
+      const seq = ++managerRequest;
+      manager.querySelector("h3").textContent = "Session #" + id;
+      bodyPanel.replaceChildren();
+      notice.textContent = "Loading…";
+      manager.showModal();
+      try {
+        const response = await fetch(url, {cache:"no-store"});
+        const data = await response.json();
+        if (seq !== managerRequest) return;
+        if (!response.ok) { notice.textContent = data.error; return; }
+        notice.textContent = "";
+        const r = data.row;
+        manager.querySelector("h3").textContent = r.vehicle_id + " · Session #" + id;
+        panelItem(bodyPanel,"p",r.session_status + " · " + r.payment_status + " · " +
+          (r.bay_number ? "Bay " + r.bay_number : "Bay pending"),"action-text");
+        panelItem(bodyPanel,"p",r.billing_mode + " · " + (r.parking_fee == null ? "No fee recorded" : "RM " + Number(r.parking_fee).toFixed(2)), "footnote");
+        for (const [label,field] of [["Entry","entry_time"],["Billing cutoff","billing_time"],["Payment","payment_time"],["Exit","exit_time"],["Cancelled","cancelled_at"]]) {
+          if (r[field]) panelItem(bodyPanel,"p",label + " · " + r[field],"footnote");
+        }
+        const controls = panelItem(bodyPanel,"div","","action-forms");
+        let busy = false;
+        async function submit(action, question, extra={}, route=url) {
+          if (busy || !window.confirm(r.vehicle_id + " · #" + id + " — " + question)) return;
+          busy = true;
+          const buttons = controls.querySelectorAll("button");
+          buttons.forEach(b => b.disabled = true);
+          notice.textContent = "Updating…";
+          try {
+            const res = await fetch(route, {method:"POST", headers:{"X-CSRF-Token":CSRF_TOKEN,"X-Requested-With":"XMLHttpRequest"},
+              body:new URLSearchParams({session_id:id, action, version:data.version, confirm:"1", ...extra})});
+            const result = await res.json();
+            if (seq !== managerRequest) return;
+            notice.textContent = result.error || result.action_message || result.message;
+            if (res.ok) {
+              controls.replaceChildren();
+              await pollAdminStatus();
+            }
+          } catch { if (seq === managerRequest) notice.textContent = "Connection interrupted. Reopen Manage to verify."; }
+          finally { busy = false; buttons.forEach(b => b.disabled = false); }
+        }
+        function choice(label, options) {
+          const select = panelItem(controls,"select","");
+          select.setAttribute("aria-label",label);
+          select.add(new Option(label,""));
+          options.forEach(v => select.add(new Option(v,v)));
+          return select;
+        }
+        const open = ["ACTIVE","PAYMENT_PENDING","EXIT_AUTHORIZED"].includes(r.session_status);
+        if (open) {
+          const ticket = panelItem(controls,"button","Driver PIN","btn btn-secondary");
+          ticket.onclick = () => {
+            manager.close();
+            document.querySelector('[data-pass="' + id + '"]').click();
+          };
+        }
+        if (r.session_status === "ACTIVE" && r.payment_status === "UNPAID" && data.choices.length) {
+          const bay = choice(data.hardware ? "Occupied bay" : "Free bay",data.choices);
+          panelItem(controls,"button",r.bay_number ? "Correct bay" : "Assign bay","btn btn-amber").onclick = () =>
+            bay.value ? submit("bay","Confirm vehicle in Bay " + bay.value + "?",{bay:bay.value}) : notice.textContent="Select a bay.";
+        }
+        if (r.session_status === "PAYMENT_PENDING" && r.payment_status === "UNPAID" && data.ready) {
+          panelItem(controls,"button","Reset checkout","btn btn-secondary").onclick = () =>
+            submit("reset","Clear the unpaid quote and resume billing from the original entry?");
+        }
+        if (["ACTIVE","PAYMENT_PENDING"].includes(r.session_status) && r.payment_status === "UNPAID") {
+          const reason = choice("Cancellation reason",data.reasons);
+          panelItem(controls,"button",r.bay_number ? "Cancel session" : "Cancel entry","btn btn-danger").onclick = () =>
+            reason.value ? submit("cancel","Cancel and stop billing? This revokes driver access and leaves physical gates unchanged. Reason — " + reason.value,{reason:reason.value}) : notice.textContent="Select a cancellation reason.";
+        }
+        if (r.session_status === "EXIT_AUTHORIZED" && r.payment_status === "PAID" && data.ready) {
+          if (data.hardware) panelItem(controls,"button","Resend exit command","btn btn-secondary").onclick = () =>
+            submit("resend","Verify the vehicle at IR2. Resend gate approval?",{},"/resend_exit_cmd");
+          panelItem(controls,"button","Complete exit manually","btn btn-amber").onclick = () =>
+            submit("complete","Confirm the vehicle has physically left and the exit is clear.",{confirm_override:"1"},"/manual_complete_exit");
+        }
+        if (!data.ready && open) panelItem(bodyPanel,"p","Waiting for fresh hardware readings.","footnote");
+        panelItem(bodyPanel,"h4","Recovery history","card-meta").style.marginTop="20px";
+        if (!data.history.length) panelItem(bodyPanel,"p","No recovery actions recorded.","footnote");
+        for (const h of data.history) panelItem(bodyPanel,"p",h.happened_at.replace("T"," ") + " · " + h.action +
+          (h.reason ? " · " + h.reason : "") + (h.new_bay ? " · " + (h.old_bay || "Pending") + " → " + h.new_bay : ""), "footnote");
+      } catch { if (seq === managerRequest) notice.textContent="Unable to load session. Reopen Manage."; }
     });
     let serverOffsetMs = {{ server_now_ms }} - Date.now();
     let savedBillingDemo = {{ demo|tojson }};
@@ -3081,7 +3294,7 @@ HTML = """
         '<div class="action-forms">' +
         (pe.recovery ? '<form method="post" action="/assign_pending_bay">' + hInput("csrf_token", CSRF_TOKEN) + hInput("session_id", pe.session_id) + '<label>' + (pe.automatic ? 'Recovery · occupied bay' : 'Manual Bay') + '</label><select name="bay">' + bayOpts + '</select><button class="btn btn-success" type="submit">Assign Bay</button></form>' :
         '<p class="action-text">Automatic detection · Park in one free bay and wait for three consistent readings.</p>') +
-        '<form method="post" action="/cancel_pending_entry">' + hInput("csrf_token", CSRF_TOKEN) + hInput("session_id", pe.session_id) + '<button class="btn btn-danger" type="submit">Cancel Pending Entry</button></form>' +
+        '<button type="button" class="btn btn-secondary" data-manage="' + Number(pe.session_id) + '">Manage entry</button>' +
         '</div></section>';
     }
     function renderPendingExit(px) {
@@ -3654,8 +3867,12 @@ HTML = """
         return "<tr><td>" + esc(r.session_id) + "</td><td><b>" + esc(r.vehicle_id) + "</b>" +
           (["ACTIVE","PAYMENT_PENDING","EXIT_AUTHORIZED"].includes(r.session_status)
             ? ' <button type="button" class="btn btn-secondary" data-pass="' + Number(r.session_id) + '" data-vehicle="' + esc(r.vehicle_id) + '">Driver PIN</button>' : "") +
-          "</td><td>" + esc(bayTxt) + "</td><td>" + esc(r.entry_time) + "</td><td>" + esc(r.billing_time || "-") + "</td><td>" + esc(r.payment_time || "-") + "</td><td>" + esc(r.exit_time || "-") + "</td><td>" + esc(r.cancelled_at || "-") + "</td><td>" + dur + "<br><small>" + (r.billing_mode === "demo" ? "Demo" : "Real-Time") + "</small></td><td>" + fmt(r.parking_fee, 2) + "</td><td>" + (r.parking_fee === 0 && r.payment_status === "PAID" ? "FREE" : esc(r.payment_status)) + '</td><td><span class="' + stCls + '">' + esc(r.session_status) + "</span></td></tr>";
+          "</td><td>" + esc(bayTxt) + "</td><td>" + esc(r.entry_time) + "</td><td>" + esc(r.billing_time || "-") + "</td><td>" + esc(r.payment_time || "-") + "</td><td>" + esc(r.exit_time || "-") + "</td><td>" + esc(r.cancelled_at || "-") + "</td><td>" + dur + "<br><small>" + (r.billing_mode === "demo" ? "Demo" : "Real-Time") + "</small></td><td>" + fmt(r.parking_fee, 2) + "</td><td>" + (r.parking_fee === 0 && r.payment_status === "PAID" ? "FREE" : esc(r.payment_status)) + '</td><td><span class="' + stCls + '">' + esc(r.session_status) + '</span></td><td><button class="btn btn-secondary" type="button" data-manage="' + Number(r.session_id) + '">' + (["ACTIVE","PAYMENT_PENDING","EXIT_AUTHORIZED"].includes(r.session_status) ? "Manage" : "View") + "</button></td></tr>";
       }).join("");
+      const unclaimed = st.bays.map((v,i) => v && !rows.some(r => r.bay_number === i+1 &&
+        ["ACTIVE","PAYMENT_PENDING","EXIT_AUTHORIZED"].includes(r.session_status)) ? i+1 : null).filter(Boolean);
+      document.getElementById("unclaimed-bays").textContent = data.use_serial && unclaimed.length ?
+        "Occupied without an assigned session · Bay " + unclaimed.join(", ") : "";
       renderScores(data.ai_metrics);
       document.getElementById("ai-tbody").innerHTML = (data.ai_rows || []).map(a => {
         const act = (a.evaluation_status === "MATCHED") ? esc(a.actual_bays) + "/4 (" + fmt(a.actual_occ_pct, 1) + "%)" : esc(a.evaluation_status);
@@ -6749,6 +6966,7 @@ def issue_driver_pass(sid, action):
         version = secrets.token_hex(24)  # Discard the issuance seed after display.
         conn.execute("""INSERT OR REPLACE INTO driver_passes(session_id, version, verifier)
                         VALUES (?, ?, ?)""", (sid, version, _pin_mac(sid, version, pin)))
+        audit_recovery(conn, sid, "Replace PIN" if action == "replace" else "Issue PIN")
         conn.commit()
         return jsonify(vehicle_id=row["vehicle_id"], session_id=sid, pin=pin)
     finally:
@@ -7427,7 +7645,9 @@ def cancel_pending_entry_route():
     sid = parse_optional_int(request.form.get("session_id"))
     if sid is None:
         return ("Invalid session ID.", 400)
-    ok = cancel_pending_entry(source="Flask Manual Cancel", expected_session_id=sid)
+    if request.form.get("confirm") != "1" or request.form.get("reason") not in CANCEL_REASONS:
+        return admin_action_response(False, "Confirm cancellation and select a reason.", 400)
+    ok, _ = recover_unpaid(sid, "cancel", request.form["reason"], None, None, pending_only=True)
     return admin_action_response(ok, "Pending entry cancelled." if ok else "Cancellation rejected: no matching pending entry could be cancelled.")
 
 @app.route("/resend_exit_cmd", methods=["POST"])
@@ -7437,7 +7657,30 @@ def resend_exit_cmd_route():
     sid = parse_optional_int(request.form.get("session_id"))
     if sid is None:
         return ("Invalid session ID.", 400)
-    ok = resend_exit_command(expected_session_id=sid)
+    with exit_checkout_lock:
+        with lock:
+            ea = state["exit_authorized"]
+            allowed = ea and ea["session_id"] == sid and (
+                not USE_SERIAL or (state["ir2"] and not state["gate_out"] and
+                not ea.get("ir2_cleared") and ea.get("wifi_until", 0) <= time.monotonic()
+                and ea.get("retry_after", 0) <= time.monotonic()))
+        if not allowed:
+            return admin_action_response(False, "Verify the authorized vehicle at IR2 and wait for any outstanding command.")
+        conn = get_conn()
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                valid = conn.execute("""SELECT 1 FROM parking_sessions WHERE session_id=?
+                    AND session_status='EXIT_AUTHORIZED' AND payment_status='PAID'""", (sid,)).fetchone()
+                if not valid:
+                    return admin_action_response(False, "Paid exit authorization required.")
+                audit_recovery(conn, sid, "Request exit resend")
+        finally:
+            conn.close()
+        ok = resend_exit_command(expected_session_id=sid)
+        if ok and USE_SERIAL:
+            with lock:
+                ea["retry_after"] = time.monotonic() + 5
     return admin_action_response(ok, "Exit command resend requested; check controller acknowledgement." if ok else "Resend rejected: no matching authorized exit.")
 
 @app.route("/admin/billing-mode", methods=["POST"])
