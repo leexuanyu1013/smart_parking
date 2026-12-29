@@ -2,7 +2,7 @@
 
 A four-bay parking demonstrator that tracks vehicles from entry to exit and forecasts occupancy 30 minutes ahead. A Windows laptop runs the parking server. A phone camera reads vehicle QR codes to simulate automatic number plate recognition (ANPR). Drivers can check a private parking pass and confirm a simulated payment.
 
-**Software milestone · Phase 6D.4** covers the application at `ddc3ad6`. The desktop launcher runs in simulation mode. Physical ESP32 integration and forecasting accuracy at the target parking site still need validation.
+**Software milestone · Phase 6D.4** covers the application at `ddc3ad6`. Phase 7C adds an optional local hardware mode. Physical ESP32 integration and forecasting accuracy at the target parking site still need validation.
 
 [Windows setup](#windows-setup) · [Run a demonstration](#run-a-demonstration) · [Billing](#billing) · [Forecasting](#forecasting) · [Troubleshooting](#troubleshooting) · [Tests](#tests)
 
@@ -80,7 +80,7 @@ To launch by double-clicking from Explorer, make the same settings available to 
 
 1. Install the [Windows ngrok agent](https://ngrok.com/download/windows). Authenticate once using the command from your ngrok account in a private terminal. Keep the token in the local agent configuration. Run `ngrok version` and `ngrok config check`. Leave the agent API on loopback port `4040`.
 2. For backup access, install [cloudflared](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) and check `cloudflared.exe --version`. A Quick Tunnel uses a temporary address. Neither route requires buying a domain.
-3. Stop any previous parking launcher and standalone tunnel for this project. Run `.\launch.cmd` in the configured PowerShell window. Wait for **Waitress · Online**. The launcher opens the laptop website automatically.
+3. Stop any previous parking launcher and standalone tunnel for this project. Run `.\launch.cmd` in the configured PowerShell window. Choose **Simulation**, click **Start server** and wait for **Waitress · Online**. The launcher opens the laptop website automatically.
 4. Look at the **service name** on the left. The top button names the provider you can switch to. When **ngrok Free · Ready** appears, scan the website QR with the phone camera. Tap **Visit Site** if prompted. Use the same browser for the parking pages.
 5. Keep the laptop awake. **Hide QR** conceals the invitation on screen. Anyone who already copied it can still use it for that launch. **Stop server** or closing the panel ends the session. Relaunch to rotate invitations.
 
@@ -239,6 +239,19 @@ print("Verified backup", target)
 
 Keep backups private and store secrets separately. To test recovery, restore a copy into an isolated project folder with the same software version. Avoid overwriting a live database or mixing it with another snapshot's WAL or SHM files.
 
+## Phase 7C operating modes
+
+Double-click **launch.cmd**. Choose **Simulation** for the existing phone QR, tunnels and simulated parking controls. Stop and relaunch to change modes. The console fallback stays in simulation. Keep the source defaults unchanged.
+
+For a supervised bench test, isolate gate actuators, verify wiring and close Serial Monitor. Choose **Hardware · laptop only**, refresh ports and verify the ESP32 COM number in Device Manager. Enumeration lists serial devices without identifying the controller. Confirm baud (default 115200) and IR polarity (default HIGH), then click **Start server**. Opening a port can reset a board. Do not operate physical gates before checking firmware and interlocks.
+
+Hardware uses a private loopback listener, admin-only gate scans and a separate local `parking_hardware.db`. It disables phone tunnels, direct Python Blynk updates and simulated vehicle controls. The server can transmit real commands after synchronization. The firmware must send newline-terminated ASCII `S:IR1,IR2,B1,B2,B3,B4` or `P:IR1,IR2,B1,B2,B3,B4,FREE,GATE_IN,GATE_OUT` periodically. Start with both IR sensors clear, then activate them individually.
+
+- **Waiting** means the port opened without a valid sample yet. Check baud and format.
+- **Synced** means a recent valid packet arrived. Check the four bays and IR polarity manually. This does not verify board identity or motor response.
+- **Stale** means readings expired after five seconds or a write failed. Commands are blocked until fresh data arrives. Bay graphics can retain old readings.
+- **Disconnected** means the reader stopped. Stop the server, reconnect and relaunch. Check pending sessions manually after any interruption. A database change can precede a failed command.
+
 ## Blynk and ESP32
 
 Blynk is optional. Set `BLYNK_TOKEN` locally and confirm the device region in `parking_system.py`. The Python application uses these virtual pins.
@@ -252,7 +265,7 @@ Blynk is optional. Set `BLYNK_TOKEN` locally and confirm the device region in `p
 | V11 | Backup payment switch. The worker waits for zero before accepting a rising edge during a pending checkout. |
 | V12, V13 | Optional forecast text and probability when `ENABLE_EXTRA_AI_PINS` is enabled |
 
-The teammate-maintained ESP32 firmware is separate. The desktop launcher requires simulation. The Python serial defaults are `COM4`, `115200` baud and `IR_ACTIVE_LEVEL = 1`. Confirm the actual port, wiring, sensor polarity, packet format, gate commands and acknowledgements with the firmware author. Validate sensors and fail-safe behavior with the mechanism secured before any physical gate test. Review scanner authorization before enabling hardware access.
+The teammate-maintained ESP32 firmware is separate. The desktop launcher defaults to simulation. The Python serial defaults are `COM4`, `115200` baud and `IR_ACTIVE_LEVEL = 1`. Confirm the actual port, wiring, sensor polarity, packet format, gate commands and acknowledgements with the firmware author. Validate sensors and fail-safe behavior with the mechanism secured before any physical gate test. Review scanner authorization before enabling hardware access.
 
 ## Tests
 
