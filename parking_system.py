@@ -1474,6 +1474,30 @@ def cancel_pending_entry(source="Flask Manual Cancel", expected_session_id=None)
     return recover_unpaid(sid, "cancel", "Other", None, None, pending_only=True)[0]
 
 
+def lcd_frame():
+    """Under lock. Display data only, no identifiers or gate instructions."""
+    pending, authorized = state["pending_exit"], state["exit_authorized"]
+    now = time.monotonic()
+    if pending:
+        if not state["ir2"] or not pending.get("wifi_present"):
+            return "L:W"
+        sen = round(pending["fee"] * 100)
+        return f"L:F{sen:08d}" if 0 < sen <= 99999999 else "L:E"
+    if authorized:
+        return "L:Z" if authorized["free"] else "L:P"
+    if state["ir2"]:
+        state.pop("lcd_departure", None)
+        return "L:W"
+    if "lcd_departure" in state:
+        start, previous = state["lcd_departure"]
+        if now < start:
+            return previous
+        if now < start + 5:
+            return "L:T"
+        state.pop("lcd_departure", None)
+    return "L:I"
+
+
 def _authorize_gate(sid, vid, bay, free=False):
     """Called under lock after checkout authorization has committed."""
     state["exit_authorized"] = {
@@ -1486,6 +1510,8 @@ def _authorize_gate(sid, vid, bay, free=False):
         "missing_bay_warned": False,
     }
     if USE_WIFI:
+        state.pop("lcd_departure", None)
+        state["exit_authorized"]["lcd_since"] = time.monotonic()
         wifi_bridge.arm(state["exit_authorized"])
     if not USE_SERIAL:
         state["gate_out"] = 1
@@ -1755,6 +1781,10 @@ def finalize_exit(source="Simulation Exit Cleared", expected_session_id=None, fo
             with lock:
                 if state["exit_authorized"] and state["exit_authorized"]["session_id"] == sid:
                     state["exit_authorized"] = None
+                    if USE_WIFI:
+                        now = time.monotonic()
+                        start = max(now, ea.get("lcd_since", now - 3) + 3)
+                        state["lcd_departure"] = (start, "L:Z" if ea.get("free") else "L:P")
                 if not USE_SERIAL:
                     state["gate_out"] = 0
                     if bay in (1, 2, 3, 4):
