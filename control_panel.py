@@ -9,7 +9,7 @@ import qrcode
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QPushButton,
-                                QVBoxLayout, QWidget)
+                                QVBoxLayout, QWidget, QDialog, QComboBox)
 
 import launch_parking as launcher
 
@@ -113,9 +113,69 @@ def set_status(pair, value, color, detail):
     note.setText(detail)
 
 
-class Panel(QWidget):
-    def __init__(self, start=launcher.start):
+class ModeDialog(QDialog):
+    def __init__(self):
         super().__init__()
+        self.setWindowTitle("Smart Parking | Operating mode")
+        self.setStyleSheet(STYLE + "QComboBox {background:#161c25;color:white;padding:9px;border:1px solid #785f25;border-radius:6px}")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(14)
+        layout.addWidget(label("SMART PARKING   /   OPERATING MODE", "badge"))
+        self.mode = QComboBox()
+        self.mode.addItems(["Simulation", "Hardware · laptop only"])
+        layout.addWidget(self.mode)
+        self.settings = QWidget()
+        form = QVBoxLayout(self.settings)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.port, self.speed, self.level = QComboBox(), QComboBox(), QComboBox()
+        self.speed.addItems(["115200", "9600", "57600", "38400", "19200"])
+        self.level.addItems(["Active HIGH", "Active LOW"])
+        for name, box in [("ESP32 serial port", self.port), ("Baud rate", self.speed), ("IR detection", self.level)]:
+            form.addWidget(label(name, "sub"))
+            form.addWidget(box)
+            if box is self.port:
+                form.addWidget(button("Refresh ports", self.refresh))
+        form.addWidget(label("Verify the port and secure the gates before starting."))
+        layout.addWidget(self.settings)
+        self.go = button("Start server", self.accept, "primary")
+        layout.addWidget(self.go)
+        self.port.currentIndexChanged.connect(
+            lambda: self.go.setEnabled(bool(self.port.currentData())))
+        self.mode.currentIndexChanged.connect(self.refresh)
+        self.refresh()
+
+    def refresh(self):
+        hardware = bool(self.mode.currentIndex())
+        self.settings.setVisible(hardware)
+        previous = self.port.currentData()
+        self.port.clear()
+        if hardware:
+            try:
+                from serial.tools.list_ports import comports
+                devices = sorted(comports())
+                if len(devices) > 1:
+                    self.port.addItem("Select the ESP32 port")
+                for item in devices:
+                    self.port.addItem(f"{item.device} · {item.description}", item.device)
+            except (ImportError, OSError):
+                self.port.addItem("Cannot list ports — check pyserial and drivers")
+            if not self.port.count():
+                self.port.addItem("No ports detected — connect ESP32 and refresh")
+            if previous and self.port.findData(previous) >= 0:
+                self.port.setCurrentIndex(self.port.findData(previous))
+        self.go.setEnabled(not hardware or bool(self.port.currentData()))
+        QTimer.singleShot(0, self.adjustSize)
+
+    def selection(self):
+        if self.mode.currentIndex():
+            return self.port.currentData(), int(self.speed.currentText()), 1 - self.level.currentIndex()
+
+
+class Panel(QWidget):
+    def __init__(self, start=launcher.start, hardware=None):
+        super().__init__()
+        self.hardware = hardware
         self.setWindowTitle("Smart Parking | Control Panel")
         self.setStyleSheet(STYLE)
         self.setMinimumWidth(750)
@@ -150,7 +210,7 @@ class Panel(QWidget):
         self.switch_btn.setEnabled(False)
         header.addWidget(self.switch_btn)
         header.addSpacing(6)
-        header.addWidget(label("SIMULATION", "badge"))
+        header.addWidget(label("HARDWARE" if hardware else "SIMULATION", "badge"))
         main.addLayout(header)
         columns = QHBoxLayout()
         columns.setSpacing(16)
@@ -177,7 +237,7 @@ class Panel(QWidget):
         set_status(self.cloudflare, "Waiting", MUTED, "Waiting for Waitress.")
         right = card(columns)
         row = QHBoxLayout()
-        row.addWidget(label("PHONE ACCESS", "tag"))
+        row.addWidget(label("HARDWARE CHECK" if hardware else "PHONE ACCESS", "tag"))
         row.addStretch()
         self.toggle_btn = button("Hide QR", self.toggle)
         self.toggle_btn.setEnabled(False)
@@ -203,6 +263,15 @@ class Panel(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
         self.timer.start(125)
+        if hardware:
+            self.switch_btn.hide()
+            self.copy_btn.hide()
+            self.toggle_btn.hide()
+            self.provider_label.setText("ESP32")
+            self.hint.setText("Phone tunnels disabled in hardware mode.")
+            self.code.setWordWrap(True)
+            self.code.setText("Keep gates secured.\n\nWaiting for sensor data…")
+            set_status(self.cloudflare, "Opening", GOLD, hardware[0])
         self.worker = threading.Thread(target=self.supervise, args=(start,), daemon=True)
         self.worker.start()
 
@@ -211,7 +280,7 @@ class Panel(QWidget):
             self.events.put((kind, message, link))
         try:
             if start is launcher.start:
-                start(self.stop_event.is_set, send, self.switches)
+                start(self.stop_event.is_set, send, self.switches, self.hardware)
             else:
                 start(self.stop_event.is_set, send)
         except (launcher.LaunchError, OSError) as exc:
@@ -254,10 +323,17 @@ class Panel(QWidget):
                 set_status(self.waitress, "Stopped", RED, message)
                 self.update_phone("disconnected", "Server stopped.", "")
                 self.footer.setText("Close this window and relaunch after correcting the error.")
+            elif kind == "sensor":
+                self.code.setText({"Synced": "Sensor data received.\n\nVerify each bay and IR sensor on the dashboard before testing gates.",
+                                   "Stale": "No recent readings. Gate commands blocked.",
+                                   "Disconnected": "Check USB and restart the launcher."}.get(message, "Waiting for valid P: or S: packets…"))
+                set_status(self.cloudflare, message, GREEN if message == "Synced" else GOLD, link)
             elif kind == "laptop":
                 self.local = link
                 self.open_btn.setEnabled(True)
                 set_status(self.waitress, "Online", GREEN, "Laptop website ready. Local access works without Cloudflare.")
+                if self.hardware:
+                    continue
                 set_status(self.cloudflare, "Connecting", GOLD, "Checking the new HTTPS address…")
             elif kind == "fallback":
                 self.fallback = message
@@ -348,6 +424,9 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setFont(QFont("Segoe UI"))
-    window = Panel()
+    dialog = ModeDialog()
+    if not dialog.exec():
+        sys.exit(0)
+    window = Panel(hardware=dialog.selection())
     window.show()
     sys.exit(app.exec())
