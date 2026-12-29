@@ -486,7 +486,21 @@ def monitor_phone(events, children, key, done, notify=None):
             return
 
 
-def run(job, server, tunnel, port, open_browser, stop, notify=None, switches=None):
+def sensor_status(port, key):
+    conn = http.client.HTTPConnection(LOCAL, port, timeout=1)
+    try:
+        conn.request("GET", "/api/status", headers={"Cookie": "parking-local-access=" + key})
+        response = conn.getresponse()
+        if response.status == 200:
+            return json.loads(response.read(8192)).get("serial_status", "Unavailable")
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    finally:
+        conn.close()
+    return "Unavailable"
+
+
+def run(job, server, tunnel, port, open_browser, stop, notify=None, switches=None, hardware=None):
     key = secrets.token_urlsafe(32)
     laptop_key = secrets.token_urlsafe(32)
     done = threading.Event()
@@ -504,7 +518,10 @@ def run(job, server, tunnel, port, open_browser, stop, notify=None, switches=Non
         env.pop("NGROK_AUTHTOKEN", None)
         env.pop("NGROK_API_KEY", None)
         hidden = {"creationflags": subprocess.CREATE_NO_WINDOW} if notify and os.name == "nt" else {}
-        print("[1/2] Starting Waitress in simulation mode...")
+        env.pop("PARKING_DEVICE", None)
+        if hardware:
+            env["PARKING_DEVICE"] = json.dumps(hardware)
+        print("Starting Waitress in hardware mode..." if hardware else "[1/2] Starting Waitress in simulation mode...")
         app = children["Parking server"] = subprocess.Popen(
             server, cwd=ROOT, stdin=subprocess.PIPE, env=env,
             stdout=subprocess.DEVNULL if hidden else None,
@@ -514,9 +531,11 @@ def run(job, server, tunnel, port, open_browser, stop, notify=None, switches=Non
             app.stdin.write(b"run\r\n")
         app.stdin.close()
         deadline = time.monotonic() + 60
-        while not (ready(port, key) and ready(laptop_port, laptop_key, "parking-local-access")):
+        while not ((hardware or ready(port, key)) and ready(laptop_port, laptop_key, "parking-local-access")):
             if stop():
                 return
+            if hardware and app.poll() is not None:
+                raise LaunchError("Hardware startup failed. Check port, close Serial Monitor and verify server settings.")
             check_children(children)
             if time.monotonic() >= deadline:
                 raise LaunchError("Waitress did not pass the private access check. Tunnel was not started.")
@@ -535,6 +554,17 @@ def run(job, server, tunnel, port, open_browser, stop, notify=None, switches=Non
             open_browser(local_link)
         except OSError:
             print("Browser did not open. Copy the full laptop link above.")
+        if hardware:
+            while not stop():
+                check_children(children)
+                status = sensor_status(laptop_port, laptop_key)
+                detail = f"{hardware[0]} · {hardware[1]} baud · IR " + ("HIGH" if hardware[2] else "LOW")
+                if status == "Disconnected":
+                    detail += " · Reconnect and restart."
+                if notify:
+                    notify("sensor", status, detail)
+                time.sleep(0.6)
+            return
         if switches is not None and notify:
             path = os.getenv("NGROK_EXE") or shutil.which("ngrok.exe")
             if not path and os.getenv("LOCALAPPDATA"):
@@ -582,14 +612,14 @@ def run(job, server, tunnel, port, open_browser, stop, notify=None, switches=Non
                 child.stdout.close()
 
 
-def start(stop, notify=None, switches=None):
+def start(stop, notify=None, switches=None, hardware=None):
     if os.name != "nt":
         raise LaunchError("Use launch.cmd on Windows.")
     path = os.environ.get("CLOUDFLARED_EXE") or shutil.which("cloudflared.exe")
     tunnel = [str(Path(path).resolve())] if path and Path(path).is_file() else None
     port = check_port(os.getenv("PORT", "5000"))
     server = server_command()
-    run(WindowsJob(), server, tunnel, port, os.startfile, stop, notify, switches)
+    run(WindowsJob(), server, tunnel, port, os.startfile, stop, notify, switches, hardware)
 
 
 def main():
