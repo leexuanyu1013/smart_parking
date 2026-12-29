@@ -23,7 +23,6 @@ flowchart TB
     Model["Random Forest model bundle"] --> AI
     AI -->|Forecasts and evaluations| DB
     AI -->|Advisory results| App
-    App <-.->|Optional telemetry and payment backup| Blynk["Blynk"]
     App <-.->|Serial mode only| Board["ESP32 integration pending"]
 ```
 
@@ -63,7 +62,6 @@ Keep `USE_SERIAL = False`. The launcher uses a local `start.ps1` if present and 
 | --- | --- |
 | `ADMIN_PASSWORD` | Required for administrator login and launcher startup. Use a strong, private password. |
 | `FLASK_SECRET_KEY` | Required for launcher startup. Keep a long random value stable across restarts. Changing it invalidates signed sessions and can require replacing driver PINs. |
-| `BLYNK_TOKEN` | Optional device token. Leave unset for an isolated software demonstration. |
 | `PORT` | Tunnel origin port, normally `5000`. The launcher picks a separate local browser port. |
 | `NGROK_EXE` and `CLOUDFLARED_EXE` | Optional absolute executable paths if Windows cannot find the programs. |
 
@@ -183,7 +181,7 @@ Choose **Admin → AI Forecast Demo** and press **Start AI Demo**. The model use
 | Clearing out | 4 | 3 | 0 |
 | Steady demand | 2 | 2 | 2 |
 
-Each second advances one simulated minute. The final absolute error compares the prediction with the scripted outcome. **Stop AI Demo** freezes an unfinished run without scoring it. **Reset AI Demo** clears the replay. The replay is shared by administrators in the running process and stays separate from normal evaluation, billing, gates and Blynk.
+Each second advances one simulated minute. The final absolute error compares the prediction with the scripted outcome. **Stop AI Demo** freezes an unfinished run without scoring it. **Reset AI Demo** clears the replay. The replay is shared by administrators in the running process and stays separate from normal evaluation, billing, gates.
 
 ### What the benchmarks show
 
@@ -245,25 +243,16 @@ Double-click **launch.cmd**. Choose **Simulation** for the existing phone QR, tu
 
 For a supervised bench test, isolate gate actuators, verify wiring and close Serial Monitor. Choose **Hardware · laptop only**, refresh ports and verify the ESP32 COM number in Device Manager. Enumeration lists serial devices without identifying the controller. Confirm baud (default 115200) and IR polarity (default HIGH), then click **Start server**. Opening a port can reset a board. Do not operate physical gates before checking firmware and interlocks.
 
-Hardware uses a private loopback listener, admin-only gate scans and a separate local `parking_hardware.db`. It disables phone tunnels, direct Python Blynk updates and simulated vehicle controls. The server can transmit real commands after synchronization. The firmware must send newline-terminated ASCII `S:IR1,IR2,B1,B2,B3,B4` or `P:IR1,IR2,B1,B2,B3,B4,FREE,GATE_IN,GATE_OUT` periodically. Start with both IR sensors clear, then activate them individually.
+Hardware uses a private loopback listener, admin-only gate scans and a separate local `parking_hardware.db`. It disables phone tunnels, and simulated vehicle controls. The server can transmit real commands after synchronization. The firmware must send newline-terminated ASCII `S:IR1,IR2,B1,B2,B3,B4` or `P:IR1,IR2,B1,B2,B3,B4,FREE,GATE_IN,GATE_OUT` periodically. Start with both IR sensors clear, then activate them individually.
 
 - **Waiting** means the port opened without a valid sample yet. Check baud and format.
 - **Synced** means a recent valid packet arrived. Check the four bays and IR polarity manually. This does not verify board identity or motor response.
 - **Stale** means readings expired after five seconds or a write failed. Commands are blocked until fresh data arrives. Bay graphics can retain old readings.
 - **Disconnected** means the reader stopped. Stop the server, reconnect and relaunch. Check pending sessions manually after any interruption. A database change can precede a failed command.
 
-## Blynk and ESP32
+## ESP32 and checkout
 
-Blynk is optional. Set `BLYNK_TOKEN` locally and confirm the device region in `parking_system.py`. The Python application uses these virtual pins.
-
-| Pins | Purpose |
-| --- | --- |
-| V0, V1–V4 | Free space count and individual bay states |
-| V5, V6 | Entry and exit gate states |
-| V7 | Forecast risk and probability when available |
-| V8–V10 | Checkout vehicle, duration, fee or settlement status |
-| V11 | Backup payment switch. The worker waits for zero before accepting a rising edge during a pending checkout. |
-| V12, V13 | Optional forecast text and probability when `ENABLE_EXTRA_AI_PINS` is enabled |
+Confirm simulated payments in the Driver Portal or use the authenticated admin backup. No cloud dashboard token is needed. If a private start.ps1 requires a legacy payment token, remove that check locally. This branch retains USB serial and simulation modes. A Wi-Fi bridge needs a separate device listener.
 
 The teammate-maintained ESP32 firmware is separate. The desktop launcher defaults to simulation. The Python serial defaults are `COM4`, `115200` baud and `IR_ACTIVE_LEVEL = 1`. Confirm the actual port, wiring, sensor polarity, packet format, gate commands and acknowledgements with the firmware author. Validate sensors and fail-safe behavior with the mechanism secured before any physical gate test. Review scanner authorization before enabling hardware access.
 
