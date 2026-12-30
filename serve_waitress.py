@@ -39,6 +39,27 @@ def configure_demo_access(app, key, laptop_key=None):
                 response.headers["Cache-Control"] = "no-store"
                 return response
         if not hmac.compare_digest(request.cookies.get(cookie, "").encode(), expected.encode()):
+            if request.path == "/parking-app" and request.method == "GET":
+                # An installed app may have separate cookies. Validate the same invitation
+                # through the original entry point. Never embed it in the manifest.
+                response = make_response("""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+                <body style="background:#090b10;color:white;font:17px system-ui;margin:32px">
+                <h2 style="color:#ffc329">Smart Parking</h2>
+                <p>Paste the latest private phone link from the control panel to open this app.</p>
+                <input type="password" aria-label="Private phone link" autocomplete="off" style="width:100%;padding:10px">
+                <button style="background:#ffc329;padding:12px;margin-top:16px;border-radius:8px">Open parking</button>
+                <script>document.querySelector('button').onclick=()=>{
+                try{
+                  const u=new URL(document.querySelector('input').value.trim());
+                  const key=u.searchParams.get('invite');
+                  if(u.origin===location.origin && u.pathname==='/' && key){
+                    location.replace('/?invite='+encodeURIComponent(key));return;
+                  }
+                }catch{}
+                document.querySelector('p').textContent='Check the link. If the domain changed, install from the new site.';
+                }</script>""")
+                response.headers["Cache-Control"]="no-store"
+                return response
             response = make_response("Open the full private link shown in the parking launcher.", 403)
             if not local and request.path == "/api/status":
                 response.headers["X-Parking-Launch"] = launch_id
