@@ -1,15 +1,45 @@
 """Driver accounts and in-person vehicle linking. All data lives in the active parking DB."""
 from contextlib import closing
+from pathlib import Path
 import re
 import secrets
 import time
 
-from flask import jsonify, redirect, render_template_string, request, session
+from flask import abort, jsonify, redirect, render_template_string, request, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 VEHICLES = ("CAR001", "CAR002", "CAR003", "CAR004")
 LOGIN_SECONDS = 8 * 3600
 PAIR_SECONDS = 600
+
+
+def configure_demo(p):
+    """Select the demo database before any runtime workers start."""
+    filename = "parking_demo_hardware.db" if p.USE_SERIAL else "parking_demo.db"
+    target = Path(p.BASE_DIR) / filename
+    if target.is_symlink() or (target.exists() and target.stat().st_nlink != 1):
+        raise RuntimeError("Demo database must be a separate file")
+    p.DB_FILE = str(target)
+    p.QUICK_DEMO = True
+
+
+def seed_demo(db):
+    # Never adopt a normal database or an existing user's login.
+    db.execute("CREATE TABLE IF NOT EXISTS demo_roster(vehicle TEXT PRIMARY KEY, driver INTEGER UNIQUE)")
+    if not db.execute("SELECT 1 FROM demo_roster").fetchone():
+        if any(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+               for table in ("drivers", "parking_sessions", "vehicle_links")):
+            raise RuntimeError("Refusing to reuse non-demo records")
+        for index, car in enumerate(VEHICLES, 1):
+            uid = db.execute("INSERT INTO drivers(username,password_hash) VALUES(?,?)",
+                             (f"driver{index}", "!")).lastrowid
+            db.execute("INSERT INTO vehicle_links(vehicle_id,driver_id) VALUES(?,?)", (car, uid))
+            db.execute("INSERT INTO demo_roster VALUES(?,?)", (car, uid))
+    for car in VEHICLES:
+        if not db.execute("""SELECT 1 FROM demo_roster r JOIN vehicle_links l
+            ON l.vehicle_id=r.vehicle AND l.driver_id=r.driver JOIN drivers d ON d.id=r.driver
+            WHERE r.vehicle=? AND d.password_hash='!' AND l.revoked_at IS NULL""", (car,)).fetchone():
+            raise RuntimeError("Demo vehicle links are incomplete")
 
 
 def initialize(db):
@@ -43,13 +73,42 @@ def install(p):
     app = p.app
     dummy = generate_password_hash(secrets.token_urlsafe(24))
 
+    @app.before_request
+    def separate_demo_routes():
+        if p.QUICK_DEMO and request.endpoint in {"driver_auth", "request_link", "verify_drivers"}:
+            abort(404)
+
+    @app.post("/drivers/quick")
+    def quick_driver():
+        if not p.QUICK_DEMO:
+            abort(404)
+        car = request.form.get("vehicle")
+        if car not in VEHICLES:
+            abort(400)
+        token = secrets.token_urlsafe(32)
+        with closing(p.get_conn()) as db, db:
+            changed = db.execute("""UPDATE drivers SET login_token=?, expires=?
+                WHERE password_hash='!' AND id IN (
+                    SELECT r.driver FROM demo_roster r JOIN vehicle_links l
+                    ON l.vehicle_id=r.vehicle AND l.driver_id=r.driver
+                    WHERE r.vehicle=? AND l.revoked_at IS NULL)""",
+                (token, time.time()+LOGIN_SECONDS, car)).rowcount
+            if changed != 1:
+                abort(409)
+            db.execute("UPDATE drivers SET login_token=NULL WHERE login_token=?", (session.get("member"),))
+        session.clear()
+        session["member"] = token
+        return redirect("/drivers", 303)
+
     def page(**data):
-        return render_template_string(PAGE, csrf=p.csrf_token_value(), vehicles=VEHICLES, **data)
+        return render_template_string(PAGE, demo=p.QUICK_DEMO, csrf=p.csrf_token_value(), vehicles=VEHICLES, **data)
 
     @app.get("/drivers")
     def drivers():
         with closing(p.get_conn()) as db:
             user = identity(db)
+            if p.QUICK_DEMO and not user:
+                return redirect("/")
             links = [] if not user else db.execute("""SELECT vehicle_id FROM vehicle_links
                 WHERE driver_id=? AND revoked_at IS NULL ORDER BY vehicle_id""", (user["id"],)).fetchall()
             return page(user=user, links=links, now=time.time())
@@ -100,7 +159,7 @@ def install(p):
             db.execute("""UPDATE drivers SET login_token=NULL, pair_code=NULL, requested=NULL
                           WHERE login_token=?""", (session.pop("member", None),))
         session.pop("driver_pass", None)
-        return redirect("/my-parking", 303)
+        return redirect("/" if p.QUICK_DEMO else "/my-parking", 303)
 
     @app.post("/drivers/request")
     def request_link():
@@ -198,7 +257,8 @@ output{font:bold 22px monospace;display:block;margin:12px 0}#notice{color:#ffb48
 </style>
 {% set token %}<input type="hidden" name="csrf_token" value="{{csrf}}">{% endset %}
 {% set cars %}<label>Vehicle<select name="vehicle">{% for v in vehicles %}<option>{{v}}</option>{% endfor %}</select></label>{% endset %}
-<header><b>SMART PARKING</b><a href="{{'/admin' if admin else '/my-parking'}}">{{'Dashboard' if admin else 'Guest access'}}</a></header>
+{% if demo %}<header><b>QUICK DEMO</b><a href="/">Switch car</a></header>{% else %}
+<header><b>SMART PARKING</b><a href="{{'/admin' if admin else '/my-parking'}}">{{'Dashboard' if admin else 'Guest access'}}</a></header>{% endif %}
 {% if error %}<section role="alert"><p>{{error}}</p><a href="{{'/admin/drivers' if admin else '/drivers'}}">Go back</a></section>
 {% elif admin %}
 <section><h1>Verify a vehicle</h1><p>Check proof of vehicle ownership in person. A plate or pairing code alone is insufficient. Changes apply to future visits only.</p>
@@ -213,13 +273,13 @@ output{font:bold 22px monospace;display:block;margin:12px 0}#notice{color:#ffb48
 {% elif user %}
 <section><header><h1>{{user.username}}</h1><form method="post" action="/drivers/logout">{{token}}<button class="alt">Sign out</button></form></header>
 <p>Linked vehicles · {{links|map(attribute='vehicle_id')|join(', ') or 'None yet'}}</p>
-<details {{'open' if not links or user.requested else ''}}><summary>Link a vehicle before entry</summary>
+{% if not demo %}<details {{'open' if not links or user.requested else ''}}><summary>Link a vehicle before entry</summary>
 <p>Only visits starting after approval appear here. For an existing guest visit, use Guest access.</p>
 <form method="post" action="/drivers/request">{{token}}{{cars}}<button>Get pairing code</button></form>
 {% if user.requested and user.deadline>now %}<div id="pair"><output>{{user.requested}} · {{user.pair_code}}</output>
 Show this code privately to the administrator with your username and proof of vehicle ownership within 10 minutes. Refresh after approval.</div>
 <script>setTimeout(()=>document.getElementById('pair').remove(),{{((user.deadline-now)*1000)|int}})</script>{% endif %}
-</details></section>
+</details>{% endif %}</section>
 <div id="notice" role="status"></div>
 <section><h2>Current visits</h2><div id="current">Checking visits…</div></section>
 <section><h2>Recent history</h2><div id="past"></div></section>
