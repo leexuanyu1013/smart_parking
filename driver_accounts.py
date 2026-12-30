@@ -242,6 +242,7 @@ def install(p):
 
 PAGE = """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="manifest" href="/parking.webmanifest"><meta name="theme-color" content="#090b10">
 <title>Smart Parking · {{ 'Vehicle links' if admin else 'Driver account' }}</title>
 <style>
 *{box-sizing:border-box}body{background:#090b10;color:#f7f8fb;font:16px/1.5 system-ui;margin:auto;padding:24px 16px;max-width:800px}
@@ -313,6 +314,14 @@ Show this code privately to the administrator with your username and proof of ve
 </details>{% endif %}</section>
 <div id="notice" role="status"></div>
 <section><h2>Current visits <span id="live" class="wait">Checking</span></h2><div id="current">Checking visits…</div></section>
+<section id="parking-alerts" data-guest="0" data-csrf="{{csrf}}" style="background:#131821;border:1px solid #343a46;border-radius:15px;padding:16px;margin:16px 0">
+  <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+    <strong style="color:#ffcb36">Parking alerts</strong>
+    <button type="button" disabled style="background:#ffcb36;color:#100e08;border:0;border-radius:9px;padding:11px 15px;font-weight:750;cursor:pointer">Enable alerts</button>
+  </div>
+  <p role="status" style="color:#bbc5d2;font-size:14px;margin:10px 0 0;line-height:1.5">Checking support…</p>
+</section>
+<script defer src="/parking-alerts.js"></script>
 <section><h2>Recent history</h2><div id="past"></div></section>
 <script>
 const current=document.querySelector('#current'), past=document.querySelector('#past'), notice=document.querySelector('#notice');
