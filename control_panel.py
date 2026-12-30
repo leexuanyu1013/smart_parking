@@ -9,7 +9,7 @@ import qrcode
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QPushButton,
-                                QVBoxLayout, QWidget, QDialog, QComboBox, QLineEdit)
+                                QVBoxLayout, QWidget, QDialog, QComboBox, QLineEdit, QCheckBox)
 
 import launch_parking as launcher
 import wifi_bridge
@@ -126,6 +126,15 @@ class ModeDialog(QDialog):
         self.mode = QComboBox()
         self.mode.addItems(["Simulation", "Hardware · USB serial (laptop only)", "Hardware · Wi-Fi (ESP32)"])
         layout.addWidget(self.mode)
+        self.quick = QCheckBox("Quick demo · one-tap drivers")
+        self.quick.setStyleSheet("color:#ffca33;font-weight:700")
+        layout.addWidget(self.quick)
+        warning = label("Separate demo data. Anyone with the link can pay for any demo car. "
+                        "Hardware gates still move. Finish all visits before switching.", "sub")
+        warning.setWordWrap(True)
+        warning.hide()
+        self.quick.toggled.connect(warning.setVisible)
+        layout.addWidget(warning)
         self.settings = QWidget()
         form = QVBoxLayout(self.settings)
         form.setContentsMargins(0, 0, 0, 0)
@@ -247,6 +256,8 @@ class Panel(QWidget):
         self.switch_btn.setEnabled(False)
         header.addWidget(self.switch_btn)
         header.addSpacing(6)
+        if os.getenv("PARKING_QUICK_DEMO") == "1":
+            self.setWindowTitle("Smart Parking | QUICK DEMO")
         header.addWidget(label("WI-FI" if self.wifi else "HARDWARE" if hardware else "SIMULATION", "badge"))
         main.addLayout(header)
         columns = QHBoxLayout()
@@ -469,6 +480,7 @@ if __name__ == "__main__":
     dialog = ModeDialog()
     if not dialog.exec():
         sys.exit(0)
+    os.environ["PARKING_QUICK_DEMO"] = "1" if dialog.quick.isChecked() else "0"
     window = Panel(hardware=dialog.selection())
     window.show()
     sys.exit(app.exec())
