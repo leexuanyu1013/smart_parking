@@ -101,6 +101,10 @@ def main():
                                    threads=2, max_request_body_size=128, channel_timeout=5)
         else:
             configure_device(device)
+    if os.environ.pop("PARKING_QUICK_DEMO", "0") == "1":
+        if not invite or not laptop_key:
+            raise RuntimeError("Quick demo requires the private launcher")
+        parking_system.driver_accounts.configure_demo(parking_system)
     started = parking_system.start_runtime()
     if wifi is not None:
         Thread(target=bridge.run, daemon=True, name="esp-http").start()
