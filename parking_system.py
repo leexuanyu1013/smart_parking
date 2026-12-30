@@ -852,6 +852,44 @@ def history_feature(occupied, observed_at, *, record=False):
     return (occupied - row["occupied_bays"]) / 4.0 * HISTORY_TARGET / age, status, age
 
 
+def ai_readiness():
+    """Read-only admin snapshot. Never create samples by refreshing the dashboard."""
+    now = int(time.time())
+    source = occupancy_source()
+    with lock:
+        sensor = serial_status()
+    result = dict(transport="Wi-Fi" if USE_WIFI else "USB" if USE_SERIAL else "Simulation",
+                  quick=QUICK_DEMO, model=ai_load_status, sensor=sensor,
+                  samples=None, latest_age=None, pending=None, countdown=None,
+                  window=HISTORY_TARGET - HISTORY_TOLERANCE, status="STORAGE UNAVAILABLE")
+    try:
+        from contextlib import closing
+        with closing(get_conn()) as db:
+            count, oldest, latest = db.execute(f"""
+                SELECT count(*), min(observed_at), max(observed_at) FROM {_history_table}
+                WHERE source=? AND observed_at BETWEEN ? AND ?""",
+                (source, now-HISTORY_TARGET-HISTORY_TOLERANCE, now)).fetchone()
+            pending = db.execute("""SELECT count(*) FROM ai_predictions
+                WHERE evaluation_status='PENDING' AND forecast_source=? AND horizon_min=30""",
+                (source,)).fetchone()[0]
+    except sqlite3.Error:
+        return result
+    age = now-oldest if count else 0
+    result.update(samples=count, pending=pending, latest_age=now-latest if count else None)
+    if USE_SERIAL and sensor != "Synced":
+        result["status"] = "WAITING FOR SENSORS"
+    elif not count:
+        result["status"] = "WAITING FOR SAMPLE"
+    elif now-latest > 3*AI_FORECAST_INTERVAL_SEC:
+        result["status"] = "SAMPLING PAUSED"
+    else:
+        # The oldest in-range observation enters the accepted window first.
+        remaining = max(0, result["window"]-age)
+        result.update(countdown=remaining, status="READY" if not remaining else
+                      "ESTIMATED" if age >= HISTORY_MINIMUM else "WARMING UP")
+    return result
+
+
 def forecast_snapshot(record=False):
     with lock:
         bays = list(state["bays"])
@@ -2353,6 +2391,12 @@ HTML = """
     .st-CANCELLED{background:#475569;}
     .table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid rgba(255,255,255,.10);border-radius:12px;background:#0c1017;}
     table{width:100%;min-width:780px;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums;}
+    #ai-readiness .ready-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(205px,100%),1fr));gap:12px}
+    .ready-grid div{background:#0c1017;color:#bbc5d2;border:1px solid #29303c;border-radius:12px;padding:15px}
+    .ready-grid strong{display:block;margin-top:6px;color:#fff;font:700 1.25rem var(--fm);overflow-wrap:anywhere}
+    #ready-bar{width:100%;accent-color:#ffc21c;margin:16px 0 8px;height:10px}
+    #ai-readiness p{color:#bbc5d2;line-height:1.55;margin:5px 0}
+    #ai-readiness a{display:inline-block;color:var(--gold);margin-top:10px;font-weight:700}
     #ai-demo .demo-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr));gap:12px;margin:16px 0}
     #ai-demo .demo-grid div{padding:15px;background:#0c1017;border:1px solid #29303c;border-radius:12px;color:#adb9c9}
     #ai-demo strong{display:block;color:#fff;font-size:1.4rem;margin-top:6px;font-variant-numeric:tabular-nums}
@@ -2989,6 +3033,20 @@ HTML = """
           </tbody>
         </table>
       </div>
+    </section>
+
+    <section class="card anim-in d5" id="ai-readiness">
+      <div class="card-head"><h3>AI demonstration readiness</h3><span class="card-meta" id="ready-source"></span></div>
+      <div class="ready-grid">
+        <div>Occupancy history<strong id="ready-status"></strong></div>
+        <div>Time to full history<strong id="ready-time"></strong></div>
+        <div>Recent samples<strong id="ready-samples"></strong></div>
+        <div>Pending forecasts<strong id="ready-pending"></strong></div>
+      </div>
+      <progress id="ready-bar" aria-label="Progress to the 30-minute history window"></progress>
+      <p id="ready-hint"></p>
+      <p><strong id="ready-model"></strong> <span id="ready-info"></span></p>
+      <a href="#ai-demo">Open 30-second replay ↓</a>
     </section>
 
     <section class="card anim-in d5" id="ai-demo">
@@ -3941,6 +3999,7 @@ HTML = """
         ["ACTIVE","PAYMENT_PENDING","EXIT_AUTHORIZED"].includes(r.session_status)) ? i+1 : null).filter(Boolean);
       document.getElementById("unclaimed-bays").textContent = data.use_serial && unclaimed.length ?
         "Occupied without an assigned session · Bay " + unclaimed.join(", ") : "";
+      renderReadiness(data.readiness);
       renderScores(data.ai_metrics);
       document.getElementById("ai-tbody").innerHTML = (data.ai_rows || []).map(a => {
         const act = (a.evaluation_status === "MATCHED") ? esc(a.actual_bays) + "/4 (" + fmt(a.actual_occ_pct, 1) + "%)" : esc(a.evaluation_status);
@@ -3948,6 +4007,55 @@ HTML = """
       }).join("");
       handleVehicleLifecycle(data);
     }
+    let readinessTick;
+    function renderReadiness(r) {
+      clearInterval(readinessTick);
+      const node = key => document.getElementById("ready-" + key);
+      const bar = node("bar");
+      const put = (k,v) => node(k).textContent = v == null ? "—" : v;
+      put("source", r.transport + (r.quick ? " · Quick Demo" : " · Normal"));
+      put("status", r.status);
+      node("status").style.color = r.status === "READY" ? "#52dc94" : "#ffca38";
+      put("samples", r.samples);
+      put("pending", r.pending);
+      bar.max = r.window;
+      bar.value = r.countdown == null ? 0 : r.window-r.countdown;
+      const advice = {
+        "READY":"A sample is within 30 seconds of the 30-minute target.",
+        "ESTIMATED":"The forecast estimates the trend from at least 20 minutes of history.",
+        "WARMING UP":"Collecting samples. The forecast assumes no change until 20 minutes of history are available.",
+        "WAITING FOR SAMPLE":"Waiting for the first recent observation. Keep the server running.",
+        "WAITING FOR SENSORS":"Sensor feed: " + r.sensor + ". Restore the hardware connection to resume sampling.",
+        "SAMPLING PAUSED":"No recent update. Check the forecast worker and sensor feed.",
+        "STORAGE UNAVAILABLE":"Cannot read history. Check the server database."
+      };
+      put("hint",advice[r.status]);
+      put("model","Model: " + r.model.replaceAll("_"," "));
+      node("model").style.color = r.model === "READY" ? "#52dc94" : "#ffca38";
+      put("info","· Samples from the last 30 min 30 s" +
+          (r.latest_age == null ? "" : " · Last sample " + r.latest_age + " s ago") +
+          " · Billing speed and replay do not affect this clock.");
+      const start = performance.now();
+      function tick() {
+        const elapsed = Math.floor((performance.now()-start)/1000);
+        if(elapsed>=10){
+          put("status","CHECKING CONNECTION");
+          node("status").style.color="#ffca38";
+          put("time","—"); put("hint","Waiting for a fresh dashboard update.");
+          put("model",""); put("info",""); put("samples",null); put("pending",null); bar.value=0;
+          clearInterval(readinessTick);
+          return;
+        }
+        if(r.countdown == null) {put("time","—");return;}
+        const left = Math.max(0,r.countdown-elapsed);
+        const mmss = [Math.floor(left/60),left%60].map(n=>String(n).padStart(2,"0")).join(":");
+        put("time",left ? mmss : r.countdown ? "Checking…" : "00:00");
+        bar.value=r.window-left;
+      }
+      tick();
+      readinessTick=setInterval(tick,1000);
+    }
+    renderReadiness({{ readiness|tojson }});
     function renderScores(m) {
       const put = (id, text) => document.getElementById(id).textContent = text;
       put("ai-evaluation", "30-min " + m.source + " · " + m.matched + " matched · " + m.missing + " missing · Up to 100 recent results");
@@ -7550,6 +7658,7 @@ def admin_ai_demo():
 def build_admin_payload():
     metrics = forecast_metrics()
     return {
+        "readiness": ai_readiness(),
         "ai_metrics": metrics,
         "ai_summary": evaluation_summary(metrics),
         "state": build_admin_state_snapshot(),
@@ -7580,6 +7689,7 @@ def admin_dashboard():
         rows=get_sessions(),
         ai_rows=get_recent_ai_predictions(8),
         ai_summary=evaluation_summary(metrics),
+        readiness=ai_readiness(),
         ai_metrics=metrics,
         demo=demo_billing_enabled(),
         hourly_rate=RATE_PER_HOUR,
