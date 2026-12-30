@@ -19,6 +19,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "parking.db")
 MODEL_FILE = os.path.join(BASE_DIR, "parking_model.pkl")
 
+QUICK_DEMO = False
 USE_WIFI = False
 USE_SERIAL = False          # Keep False for software simulation; True when ESP32 is connected
 SERIAL_PORT = "COM4"        # Verify in Windows Device Manager -> Ports (COM & LPT)
@@ -316,6 +317,8 @@ def init_db():
         """)
 
         driver_accounts.initialize(conn)
+        if QUICK_DEMO:
+            driver_accounts.seed_demo(conn)
         conn.execute("""CREATE TABLE IF NOT EXISTS admin_recovery_log (
             id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, vehicle TEXT NOT NULL,
             happened_at TEXT NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL,
@@ -2677,7 +2680,7 @@ HTML = """
       </div>
       <div class="top-actions">
         {% if wifi %}<a class="btn-nav" href="/scan">Gate Camera</a>{% endif %}
-        <a class="btn-nav" href="/admin/drivers">Vehicle links</a>
+        {% if quick_demo %}<strong style="color:#ffcb36">QUICK DEMO</strong>{% else %}<a class="btn-nav" href="/admin/drivers">Vehicle links</a>{% endif %}
         <a class="btn-nav" href="/">Driver Portal</a>
         <form method="post" action="/admin/logout">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -4712,6 +4715,17 @@ DRIVER_HOME_HTML = """
     </div>
   </header>
   <main class="wrap">
+    {% if demo_cars %}
+    <section style="margin:16px 0;padding:18px;background:#151a24;border:1px solid #755d29;border-radius:16px">
+      <strong style="color:#ffcb36;letter-spacing:.06em">QUICK DEMO · CHOOSE YOUR CAR</strong>
+      <form method="post" action="/drivers/quick" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:12px">
+        <input type="hidden" name="csrf_token" value="{{ demo_csrf }}">
+        {% for car in demo_cars %}
+        <button name="vehicle" value="{{ car }}" style="padding:15px 0;border:0;border-radius:10px;background:linear-gradient(115deg,#ffd338,#ffa909);color:#100f06;font:bold 18px system-ui;cursor:pointer">{{ car }}</button>
+        {% endfor %}
+      </form>
+    </section>
+    {% endif %}
     <section class="hero anim-in delay-1">
       <div class="hero-grid">
         <div class="hero-copy">
@@ -6917,6 +6931,8 @@ def index():
     initial_vehicle_by_bay = {}  # Public deck shows occupancy only.
     return render_cached_template(
         "driver_home", DRIVER_HOME_HTML,
+        demo_cars=driver_accounts.VEHICLES if QUICK_DEMO else (),
+        demo_csrf=csrf_token_value() if QUICK_DEMO else "",
         lambo_svg=LAMBO_SVG_HTML,
         initial_bays=initial_bays,
         initial_vehicle_by_bay=initial_vehicle_by_bay,
@@ -6932,6 +6948,8 @@ driver_accounts.install(sys.modules[__name__])
 
 @app.route("/my-parking", methods=["GET"])
 def my_parking_page():
+    if QUICK_DEMO:
+        return redirect("/drivers")
     grant = _driver_grant()
     resume = grant[0] if grant and _read_driver_session(grant) is not None else ""
     if not resume:
@@ -7557,7 +7575,7 @@ def api_admin_status():
 def admin_dashboard():
     metrics = forecast_metrics()
     return render_cached_template(
-        "admin_dashboard", HTML,
+        "admin_dashboard", HTML, quick_demo=QUICK_DEMO,
         state=build_admin_state_snapshot(),
         rows=get_sessions(),
         ai_rows=get_recent_ai_predictions(8),
