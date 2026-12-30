@@ -1,0 +1,266 @@
+"""Driver accounts and in-person vehicle linking. All data lives in the active parking DB."""
+from contextlib import closing
+import re
+import secrets
+import time
+
+from flask import jsonify, redirect, render_template_string, request, session
+from werkzeug.security import check_password_hash, generate_password_hash
+
+VEHICLES = ("CAR001", "CAR002", "CAR003", "CAR004")
+LOGIN_SECONDS = 8 * 3600
+PAIR_SECONDS = 600
+
+
+def initialize(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS drivers (
+        id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL,
+        failures INTEGER DEFAULT 0, blocked_until REAL DEFAULT 0,
+        login_token TEXT UNIQUE, expires REAL, pair_code TEXT UNIQUE, requested TEXT, deadline REAL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS vehicle_links (
+        id INTEGER PRIMARY KEY, vehicle_id TEXT NOT NULL, driver_id INTEGER NOT NULL REFERENCES drivers(id),
+        linked_at TEXT DEFAULT CURRENT_TIMESTAMP, revoked_at TEXT)""")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_driver_per_vehicle
+        ON vehicle_links(vehicle_id) WHERE revoked_at IS NULL""")
+    db.execute("""CREATE TABLE IF NOT EXISTS driver_visits (
+        session_id INTEGER PRIMARY KEY REFERENCES parking_sessions(session_id) ON DELETE CASCADE,
+        link_id INTEGER NOT NULL REFERENCES vehicle_links(id))""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS attach_future_driver
+        AFTER INSERT ON parking_sessions WHEN NEW.session_status='ACTIVE'
+        BEGIN
+            INSERT INTO driver_visits(session_id,link_id)
+            SELECT NEW.session_id,id FROM vehicle_links
+            WHERE vehicle_id=NEW.vehicle_id AND revoked_at IS NULL;
+        END""")
+
+
+def identity(db):
+    return db.execute("""SELECT id,username,requested,pair_code,deadline FROM drivers
+        WHERE login_token=? AND expires>?""", (session.get("member"), time.time())).fetchone()
+
+
+def install(p):
+    app = p.app
+    dummy = generate_password_hash(secrets.token_urlsafe(24))
+
+    def page(**data):
+        return render_template_string(PAGE, csrf=p.csrf_token_value(), vehicles=VEHICLES, **data)
+
+    @app.get("/drivers")
+    def drivers():
+        with closing(p.get_conn()) as db:
+            user = identity(db)
+            links = [] if not user else db.execute("""SELECT vehicle_id FROM vehicle_links
+                WHERE driver_id=? AND revoked_at IS NULL ORDER BY vehicle_id""", (user["id"],)).fetchall()
+            return page(user=user, links=links, now=time.time())
+
+    @app.post("/drivers/auth")
+    def driver_auth():
+        name = request.form.get("username", "").strip().lower()
+        password = request.form.get("password", "")
+        action = request.form.get("action")
+        if action not in ("register", "login") or not re.fullmatch(r"[a-z0-9_]{3,24}", name) or not 12 <= len(password) <= 128:
+            return page(error="Use 3–24 letters, digits or underscores and a 12–128 character password."), 400
+        with closing(p.get_conn()) as db:
+            row = db.execute("SELECT * FROM drivers WHERE username=?", (name,)).fetchone()
+            if row and row["blocked_until"] > time.time():
+                return page(error="Too many attempts. Try again in five minutes."), 429
+            # Run password hashing outside the write transaction.
+            if action == "register":
+                hashed = generate_password_hash(password)
+            else:
+                valid = check_password_hash(row["password_hash"] if row else dummy, password)
+            db.execute("BEGIN IMMEDIATE")
+            if action == "register":
+                if not db.execute("INSERT OR IGNORE INTO drivers(username,password_hash) VALUES(?,?)",
+                                  (name, hashed)).rowcount:
+                    return page(error="Username unavailable. Sign in or choose another."), 409
+            elif not row or not valid:
+                db.execute("""UPDATE drivers SET failures=(failures+1)%5,
+                    blocked_until=CASE WHEN failures>=4 THEN ? ELSE blocked_until END
+                    WHERE username=? AND blocked_until<=?""", (time.time()+300, name, time.time()))
+                db.commit()
+                return page(error="Check your username and password."), 403
+            token = secrets.token_urlsafe(32)
+            if not db.execute("""UPDATE drivers SET login_token=?, expires=?, failures=0,
+                blocked_until=0 WHERE username=? AND blocked_until<=?""",
+                              (token, time.time()+LOGIN_SECONDS, name, time.time())).rowcount:
+                return page(error="Try again later."), 429
+            db.commit()
+        session.pop("driver_pass", None)
+        session["member"] = token
+        return redirect("/drivers", 303)
+
+    @app.post("/drivers/logout")
+    def driver_logout():
+        with closing(p.get_conn()) as db, db:
+            db.execute("""UPDATE drivers SET login_token=NULL, pair_code=NULL, requested=NULL
+                          WHERE login_token=?""", (session.pop("member", None),))
+        session.pop("driver_pass", None)
+        return redirect("/my-parking", 303)
+
+    @app.post("/drivers/request")
+    def request_link():
+        vid = request.form.get("vehicle")
+        if vid not in VEHICLES:
+            return page(error="Choose a valid vehicle."), 400
+        with closing(p.get_conn()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            user = identity(db)
+            if not user:
+                return redirect("/drivers", 303)
+            code = secrets.token_hex(5).upper()
+            db.execute("UPDATE drivers SET requested=?,pair_code=?,deadline=? WHERE id=?",
+                       (vid, code, time.time()+PAIR_SECONDS, user["id"]))
+        return redirect("/drivers", 303)
+
+    @app.route("/admin/drivers", methods=["GET", "POST"])
+    @p.admin_required
+    def verify_drivers():
+        with closing(p.get_conn()) as db, db:
+            if request.method == "POST":
+                vid = request.form.get("vehicle")
+                if request.form.get("verified") != "1" or vid not in VEHICLES:
+                    return page(admin=True, error="Verify the driver and vehicle before confirming."), 400
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("""SELECT 1 FROM parking_sessions WHERE vehicle_id=?
+                        AND session_status IN (?,?,?)""", (vid, *p.OPEN_STATES)).fetchone():
+                    return page(admin=True, error="Finish this vehicle’s open visit first."), 409
+                if request.form.get("action") == "revoke":
+                    changed = db.execute("""UPDATE vehicle_links SET revoked_at=CURRENT_TIMESTAMP
+                        WHERE id=? AND vehicle_id=? AND revoked_at IS NULL""",
+                        (p.parse_optional_int(request.form.get("link")), vid)).rowcount
+                elif request.form.get("action") == "approve":
+                    code = request.form.get("code","").strip().upper()
+                    changed = db.execute("""INSERT OR IGNORE INTO vehicle_links(vehicle_id,driver_id)
+                        SELECT requested,id FROM drivers WHERE username=? AND requested=? AND pair_code=?
+                        AND deadline>? AND expires>?""", (request.form.get("username","").strip().lower(),
+                        vid, code, time.time(), time.time())).rowcount
+                else:
+                    changed = 0
+                if not changed:
+                    return page(admin=True, error="Check the code, username, vehicle and current links."), 409
+                db.execute("UPDATE drivers SET requested=NULL,pair_code=NULL WHERE requested=?", (vid,))
+                return redirect("/admin/drivers", 303)
+            links = db.execute("""SELECT l.id,l.vehicle_id,d.username FROM vehicle_links l
+                JOIN drivers d ON d.id=l.driver_id WHERE revoked_at IS NULL ORDER BY vehicle_id""").fetchall()
+            return page(admin=True, links=links)
+
+    @app.get("/api/drivers/visits")
+    def driver_visits():
+        with closing(p.get_conn()) as db:
+            db.execute("BEGIN")
+            user = identity(db)
+            if not user:
+                return jsonify(error="Sign in again."), 401
+            rows = db.execute("""SELECT s.session_id,s.vehicle_id,s.bay_number,s.entry_time,
+                s.exit_time,s.session_status,s.payment_status,s.parking_fee,s.payment_time,
+                s.billing_mode,s.billing_time,s.duration_minutes FROM driver_visits v
+                JOIN parking_sessions s USING(session_id) JOIN vehicle_links l ON l.id=v.link_id
+                WHERE l.driver_id=? AND (l.revoked_at IS NULL OR s.session_status='COMPLETED')
+                AND s.session_status!='CANCELLED'
+                ORDER BY (s.session_status='COMPLETED'),s.session_id DESC LIMIT 54""",
+                (user["id"],)).fetchall()
+            return jsonify(visits=[dict(r, duration=p.billed_label(r)) for r in rows])
+
+    @app.post("/api/drivers/pay")
+    @p.wifi_bridge.serialized
+    def member_payment():
+        sid = p.parse_optional_int(request.form.get("session_id"))
+        if not sid:
+            return jsonify(error="Invalid session."), 400
+        with closing(p.get_conn()) as db:
+            if not identity(db):
+                return jsonify(error="Sign in again."), 401
+        if not p.complete_payment(source="Registered driver", expected_session_id=sid,
+                                  member_token=session["member"]):
+            return jsonify(error="Checkout unavailable. Verify the vehicle at the exit."), 409
+        return jsonify(success=True)
+
+
+PAGE = """<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smart Parking · {{ 'Vehicle links' if admin else 'Driver account' }}</title>
+<style>
+*{box-sizing:border-box}body{background:#090b10;color:#f7f8fb;font:16px/1.5 system-ui;margin:auto;padding:24px 16px;max-width:800px}
+header,article{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}
+header{border-bottom:1px solid #745b16;padding-bottom:18px}b,a,small,output{color:#ffcb36}
+b,small{font-weight:800;letter-spacing:.09em}a{font-weight:600}h1,h2,p{margin:0 0 12px}h1{font-size:26px}h2{font-size:20px}
+section{padding:20px;border:1px solid #303747;border-radius:16px;background:linear-gradient(#191f29,#10141c);margin:18px 0;overflow-wrap:anywhere}
+p,form,label{color:#c7ceda}input,select,button{font:inherit;border:1px solid #424958;background:#090c12;color:white;padding:11px;border-radius:9px}
+label{display:block;margin-bottom:12px}input:not([type=checkbox]),select{display:block;width:100%;margin-top:5px}
+button{background:linear-gradient(115deg,#ffd338,#ffa909);color:#120f06;font-weight:750;cursor:pointer}
+.alt{background:#232a36;color:white}button:disabled{opacity:.5}article{border-top:1px solid #333a47;padding:16px 0}
+output{font:bold 22px monospace;display:block;margin:12px 0}#notice{color:#ffb48c}
+</style>
+{% set token %}<input type="hidden" name="csrf_token" value="{{csrf}}">{% endset %}
+{% set cars %}<label>Vehicle<select name="vehicle">{% for v in vehicles %}<option>{{v}}</option>{% endfor %}</select></label>{% endset %}
+<header><b>SMART PARKING</b><a href="{{'/admin' if admin else '/my-parking'}}">{{'Dashboard' if admin else 'Guest access'}}</a></header>
+{% if error %}<section role="alert"><p>{{error}}</p><a href="{{'/admin/drivers' if admin else '/drivers'}}">Go back</a></section>
+{% elif admin %}
+<section><h1>Verify a vehicle</h1><p>Check proof of vehicle ownership in person. A plate or pairing code alone is insufficient. Changes apply to future visits only.</p>
+<form method="post">{{token}}<label>Driver username<input name="username" required></label>{{cars}}
+<label>Private pairing code<input name="code" autocomplete="off" required maxlength="10"></label>
+<label><input type="checkbox" name="verified" value="1" required> I verified the driver and vehicle.</label>
+<button name="action" value="approve">Approve link</button></form></section>
+<section><h2>Current links</h2>{% for l in links %}<article><strong>{{l.vehicle_id}} · {{l.username}}</strong>
+<form method="post">{{token}}<input type="hidden" name="vehicle" value="{{l.vehicle_id}}"><input type="hidden" name="link" value="{{l.id}}">
+<label><input type="checkbox" required name="verified" value="1"> Confirm unlink for {{l.vehicle_id}}</label>
+<button class="alt" name="action" value="revoke">Unlink</button></form></article>{% else %}No vehicles linked.{% endfor %}</section>
+{% elif user %}
+<section><header><h1>{{user.username}}</h1><form method="post" action="/drivers/logout">{{token}}<button class="alt">Sign out</button></form></header>
+<p>Linked vehicles · {{links|map(attribute='vehicle_id')|join(', ') or 'None yet'}}</p>
+<details {{'open' if not links or user.requested else ''}}><summary>Link a vehicle before entry</summary>
+<p>Only visits starting after approval appear here. For an existing guest visit, use Guest access.</p>
+<form method="post" action="/drivers/request">{{token}}{{cars}}<button>Get pairing code</button></form>
+{% if user.requested and user.deadline>now %}<div id="pair"><output>{{user.requested}} · {{user.pair_code}}</output>
+Show this code privately to the administrator with your username and proof of vehicle ownership within 10 minutes. Refresh after approval.</div>
+<script>setTimeout(()=>document.getElementById('pair').remove(),{{((user.deadline-now)*1000)|int}})</script>{% endif %}
+</details></section>
+<div id="notice" role="status"></div>
+<section><h2>Current visits</h2><div id="current">Checking visits…</div></section>
+<section><h2>Recent history</h2><div id="past"></div></section>
+<script>
+const current=document.querySelector('#current'), past=document.querySelector('#past'), notice=document.querySelector('#notice');
+let busy=false, previous='';
+async function update(sid){
+ if(busy)return;
+ busy=true;
+ try{
+ const res=await fetch(sid?'/api/drivers/pay':'/api/drivers/visits',sid?{method:'POST',headers:{'X-CSRF-Token':{{csrf|tojson}}},body:new URLSearchParams({session_id:sid})}:{cache:'no-store'});
+ if(res.status===401){location.replace('/drivers');return}
+ const data=await res.json();
+ if(!res.ok)throw Error(data.error||'Unable to refresh.');
+ if(sid){notice.textContent='Payment confirmed.';return}
+ const key=JSON.stringify(data);
+ if(key===previous)return;
+ previous=key;
+ current.replaceChildren();past.replaceChildren();
+ for(const v of data.visits){
+ const row=document.createElement('article'), desc=document.createElement('div'), title=document.createElement('b');
+ title.textContent=v.vehicle_id+' · '+(v.bay_number?'Bay '+v.bay_number:'Bay pending');
+ desc.append(title);
+ for(const line of [v.session_status.replaceAll('_',' '),'Entry '+v.entry_time,v.exit_time&&'Exit '+v.exit_time,v.duration&&'Billed '+v.duration,v.billing_time&&v.parking_fee!=null&&'RM '+Number(v.parking_fee).toFixed(2)+' · '+v.payment_status]){
+ if(line)desc.append(document.createElement('br'),line)}
+ row.append(desc);
+ if(v.session_status==='PAYMENT_PENDING'){
+ const btn=document.createElement('button');btn.textContent='Pay now (demo)';
+ btn.onclick=()=>update(v.session_id);row.append(btn)}
+ (v.session_status==='COMPLETED'?past:current).append(row);
+ }
+ if(!current.childElementCount)current.textContent='No open visits.';
+ if(!past.childElementCount)past.textContent='No completed visits yet.';
+ }catch(e){notice.textContent=e.message;previous='';current.textContent='Refreshing…';past.replaceChildren()}
+ finally{busy=false;if(sid)update()}
+}
+update();setInterval(()=>update(),3000);
+window.onpageshow=e=>{if(e.persisted)location.reload()};
+</script>
+{% else %}
+<section><small>DRIVER PORTAL</small><h1>Driver account</h1>
+<p>Link a vehicle once to see future visits and pay at the exit. Guests can still use a private PIN.</p>
+<form method="post" action="/drivers/auth">{{token}}
+<label>Username · 3–24 letters, digits or underscores<input required name="username" autocomplete="username" pattern="[A-Za-z0-9_]{3,24}"></label>
+<label>Password · 12–128 characters<input required type="password" name="password" minlength="12" maxlength="128" autocomplete="current-password"></label>
+<button name="action" value="login">Sign in</button> <button class="alt" name="action" value="register">Register</button>
+</form></section>{% endif %}</html>"""
