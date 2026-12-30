@@ -114,6 +114,18 @@ flowchart TD
     Auth -->|Vehicle cleared exit| Complete["COMPLETED · bay released"]
 ```
 
+### Phase 7B.1 · Quick demo
+
+Use this shortcut for a supervised demonstration. Finish open visits and clear the physical gates before switching modes. The checkbox starts off each time. Leave it off for regular accounts and guests.
+
+1. Open `launch.cmd`, choose **Simulation** or **Hardware · Wi-Fi (ESP32)**, tick **Quick demo · one-tap drivers**, then start the server. USB remains laptop-only. A custom local `start.ps1` must preserve the launcher's `PARKING_QUICK_DEMO` environment variable.
+2. Check the **QUICK DEMO** label on the dashboard. Use a separate browser for the administrator and gate scanner. Give only the trusted driver phone access to the private invitation. Anyone with this invitation can choose any demo car, view its demo history and confirm a simulated payment. In hardware mode a successful checkout can move the physical exit gate.
+3. Open the website QR on the driver phone. Tap **CAR001** on the homepage. The four buttons correspond to driver1 through driver4 and CAR001 through CAR004 respectively. No account registration, password or pairing step is needed. Choosing a car signs that browser out of admin access. A new login for the same car replaces its previous login.
+4. For a paid example select **Demo** billing before entry. Quick demo and billing speed are independent. Perform the usual entry and parking steps for the selected car. The portal refreshes automatically. Scan the same car at exit and tap **Pay now (demo)** if a fee is due. Verify gate clearance and the completed visit. A free exit skips payment.
+5. Tap **Switch car** to repeat with another car. Sign out when finished. Switching drivers does not create a visit, clear a bay or cancel a transaction.
+
+The launcher selects `parking_demo.db` for simulation and `parking_demo_hardware.db` for hardware. Both persist across restarts. Return to the same mode to finish an interrupted visit. The regular databases remain separate. No new firmware or packages are needed for this change.
+
 ### Phase 7B · Driver accounts and guests
 
 Stop the launcher and back up each SQLite database before upgrading. First startup adds drivers, vehicle_links and driver_visits plus an entry trigger. Existing visits remain guest visits. Simulation and hardware have independent account lists. Use a private demo network and test credentials. This prototype has no password recovery or real payment processing.
