@@ -1,5 +1,6 @@
 import sys
 import driver_accounts
+import parking_push
 import math
 import wifi_bridge
 import os
@@ -510,6 +511,7 @@ def init_db():
             occupied_bays INTEGER NOT NULL CHECK (occupied_bays BETWEEN 0 AND 4),
             PRIMARY KEY (source, observed_at)
         ) WITHOUT ROWID""")
+        parking_push.initialize(conn)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_predictions_pending_due ON ai_predictions(evaluated_at, predicted_at) WHERE evaluated_at IS NULL")
         conn.commit()
         _history_table = table
@@ -4265,6 +4267,7 @@ DRIVER_HOME_HTML = """
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-patch" content="stage5-obsidian-gold">
+  <link rel="manifest" href="/parking.webmanifest"><meta name="theme-color" content="#090b10">
   <title>Smart Parking | Live Bay Availability</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -6346,6 +6349,7 @@ MY_PARKING_HTML = """
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-patch" content="stage5-obsidian-gold">
   <meta name="csrf-token" content="{{ csrf_token }}">
+  <link rel="manifest" href="/parking.webmanifest"><meta name="theme-color" content="#090b10">
   <title>My Parking | Smart Parking</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -6701,6 +6705,14 @@ MY_PARKING_HTML = """
         </div>
       </form>
       <button id="lock-pass" type="button" class="btn" hidden>Lock pass</button>
+<section id="parking-alerts" hidden data-guest="1" data-csrf="{{csrf_token}}" style="background:#131821;border:1px solid #343a46;border-radius:15px;padding:16px;margin:16px 0">
+  <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+    <strong style="color:#ffcb36">Parking alerts</strong>
+    <button type="button" disabled style="background:#ffcb36;color:#100e08;border:0;border-radius:9px;padding:11px 15px;font-weight:750;cursor:pointer">Enable alerts</button>
+  </div>
+  <p role="status" style="color:#bbc5d2;font-size:14px;margin:10px 0 0;line-height:1.5">Checking support…</p>
+</section>
+<script defer src="/parking-alerts.js"></script>
       <div id="result" aria-live="polite"></div>
     </section>
   </main>
@@ -6962,6 +6974,11 @@ MY_PARKING_HTML = """
     const lockPass = document.getElementById("lock-pass");
     const pinInput = document.getElementById("driver-pin");
     function showAccess(open) {
+      const alerts=document.getElementById("parking-alerts");
+      if(alerts.hidden===open){
+        alerts.hidden=!open;
+        alerts.dispatchEvent(new Event("access"));
+      }
       lookup.hidden = open;
       lockPass.hidden = !open;
       lockPass.style.display = open ? "inline-flex" : "none";
@@ -7053,6 +7070,7 @@ def driver_scan_page():
     return render_cached_template("scan_page", SCAN_HTML, csrf_token=csrf_token_value())
 
 driver_accounts.install(sys.modules[__name__])
+parking_push.install(sys.modules[__name__])
 
 @app.route("/my-parking", methods=["GET"])
 def my_parking_page():
@@ -7978,6 +7996,7 @@ def start_runtime():
         # Queue a non-blocking initial state snapshot; model loading remains asynchronous.
         refresh_ai_async(log_pred=False)
         # Do not run model prediction or external HTTP calls on the Waitress startup path.
+        parking_push.start(sys.modules[__name__])
         _runtime_started = True
         print(f"[STARTUP] Ready to serve requests in {time.perf_counter() - startup_started:.2f}s")
         return True
