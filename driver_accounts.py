@@ -254,11 +254,42 @@ label{display:block;margin-bottom:12px}input:not([type=checkbox]),select{display
 button{background:linear-gradient(115deg,#ffd338,#ffa909);color:#120f06;font-weight:750;cursor:pointer}
 .alt{background:#232a36;color:white}button:disabled{opacity:.5}article{border-top:1px solid #333a47;padding:16px 0}
 output{font:bold 22px monospace;display:block;margin:12px 0}#notice{color:#ffb48c}
+body{max-width:820px;background:radial-gradient(ellipse at 20% 0,#211c1080,transparent 420px),#090b10;min-height:100vh;color-scheme:dark}
+.brand{display:flex;align-items:center;gap:11px;font-weight:850;line-height:1.25}
+.brand:before{content:"P";display:grid;place-items:center;width:42px;height:42px;background:linear-gradient(135deg,#ffdc52,#f5a800);color:#100e08;border-radius:11px;font-size:26px}
+.brand small{display:block;font-size:11px;margin-top:3px}
+a{text-underline-offset:4px}button,a,summary{touch-action:manipulation}
+header a,summary{cursor:pointer;font-weight:650;font-size:14px;color:#ffcb36}
+summary{padding:12px 0}section{padding:clamp(14px,4vw,24px)}
+.account{background:none;border:0;padding:4px 0}
+.account header{border:0;padding:0}.account h1{font-size:clamp(24px,6vw,32px);margin:0}
+.account p{margin:3px 0 0;font-size:14px}
+.account button{padding:9px 14px;font-size:14px}
+h2{display:flex;align-items:center;gap:10px;font-size:19px}
+h2:before{content:"";background:#ffc322;width:4px;height:18px;border-radius:3px}
+#live,.pill{font-size:11px;letter-spacing:.07em;text-transform:uppercase;border-radius:7px;padding:5px 9px;color:#66e8ac;background:#103027;font-weight:750}
+#live{margin-left:auto}#live.wait,.due,.waiting{color:#ffcd55;background:#352a12}
+article{display:block;padding:14px 0 0}article+article{margin-top:18px}
+.line{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.plate{font:bold 19px ui-monospace,monospace;color:#ffcd3b;letter-spacing:.04em}
+.sub,.stamp{color:#aeb9ca;font-size:14px}
+.facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:17px 0;font-variant-numeric:tabular-nums}
+.fact{display:grid;gap:4px}.fact strong{font-size:16px}
+.charge{background:#090d14;border:1px solid #343945;border-radius:11px;padding:15px;margin:12px 0}
+.charge strong{display:block;font-size:30px;color:#ffcf46;line-height:1.3}
+.pay{width:100%;margin:4px 0 8px;min-height:50px}
+.empty{margin:0;padding:14px 0 2px;border-top:1px solid #303747}
+#notice:empty{display:none}#notice{padding:12px;border:1px solid #805438;border-radius:9px}
+#notice.success{color:#66e8ac;border-color:#215238}
+.receipt{padding-top:16px}.receipt .facts{margin:12px 0 0}
+.receipt .plate{font-size:16px}.receipt .line strong{font-size:18px}
+.receipt .sub{margin:6px 0 0}.receipt .fact strong{font-size:14px}
+@media(max-width:420px){body{padding:16px 12px}.brand{font-size:14px}.facts{gap:10px}.stamp,.sub{font-size:13px}}
 </style>
 {% set token %}<input type="hidden" name="csrf_token" value="{{csrf}}">{% endset %}
 {% set cars %}<label>Vehicle<select name="vehicle">{% for v in vehicles %}<option>{{v}}</option>{% endfor %}</select></label>{% endset %}
-{% if demo %}<header><b>QUICK DEMO</b><a href="/">Switch car</a></header>{% else %}
-<header><b>SMART PARKING</b><a href="{{'/admin' if admin else '/my-parking'}}">{{'Dashboard' if admin else 'Guest access'}}</a></header>{% endif %}
+{% if demo %}<header><div class="brand"><div>SMART PARKING<small>QUICK DEMO</small></div></div><a href="/">Switch car</a></header>{% else %}
+<header><div class="brand"><div>SMART PARKING<small>{{"ADMIN" if admin else "DRIVER PORTAL"}}</small></div></div><a href="{{'/admin' if admin else '/my-parking'}}">{{'Dashboard' if admin else 'Guest access'}}</a></header>{% endif %}
 {% if error %}<section role="alert"><p>{{error}}</p><a href="{{'/admin/drivers' if admin else '/drivers'}}">Go back</a></section>
 {% elif admin %}
 <section><h1>Verify a vehicle</h1><p>Check proof of vehicle ownership in person. A plate or pairing code alone is insufficient. Changes apply to future visits only.</p>
@@ -271,8 +302,8 @@ output{font:bold 22px monospace;display:block;margin:12px 0}#notice{color:#ffb48
 <label><input type="checkbox" required name="verified" value="1"> Confirm unlink for {{l.vehicle_id}}</label>
 <button class="alt" name="action" value="revoke">Unlink</button></form></article>{% else %}No vehicles linked.{% endfor %}</section>
 {% elif user %}
-<section><header><h1>{{user.username}}</h1><form method="post" action="/drivers/logout">{{token}}<button class="alt">Sign out</button></form></header>
-<p>Linked vehicles · {{links|map(attribute='vehicle_id')|join(', ') or 'None yet'}}</p>
+<section class="account"><header><div><h1>{{links[0].vehicle_id if demo and links else user.username}}</h1><p>{{user.username if demo else "Linked vehicles · " ~ (links|map(attribute='vehicle_id')|join(', ') or 'None yet')}}</p></div><form method="post" action="/drivers/logout">{{token}}<button class="alt">Sign out</button></form></header>
+
 {% if not demo %}<details {{'open' if not links or user.requested else ''}}><summary>Link a vehicle before entry</summary>
 <p>Only visits starting after approval appear here. For an existing guest visit, use Guest access.</p>
 <form method="post" action="/drivers/request">{{token}}{{cars}}<button>Get pairing code</button></form>
@@ -281,40 +312,103 @@ Show this code privately to the administrator with your username and proof of ve
 <script>setTimeout(()=>document.getElementById('pair').remove(),{{((user.deadline-now)*1000)|int}})</script>{% endif %}
 </details>{% endif %}</section>
 <div id="notice" role="status"></div>
-<section><h2>Current visits</h2><div id="current">Checking visits…</div></section>
+<section><h2>Current visits <span id="live" class="wait">Checking</span></h2><div id="current">Checking visits…</div></section>
 <section><h2>Recent history</h2><div id="past"></div></section>
 <script>
 const current=document.querySelector('#current'), past=document.querySelector('#past'), notice=document.querySelector('#notice');
-let busy=false, previous='';
+const live=document.querySelector('#live');
+function el(tag,style,text){
+ const node=document.createElement(tag);
+ node.className=style;
+ if(text!=null)node.textContent=text;
+ return node;
+}
+function fact(label,value){
+ const box=el('div','fact');
+ box.append(el('span','stamp',label),el('strong','',value));
+ return box;
+}
+function ticket(v){
+ const done=v.session_status==='COMPLETED', due=v.session_status==='PAYMENT_PENDING';
+ const authorized=v.session_status==='EXIT_AUTHORIZED', free=v.parking_fee===0;
+ const billed=v.billing_time && v.parking_fee!=null;
+ const amount=billed?'RM '+Number(v.parking_fee).toFixed(2):'—';
+ const mode=v.billing_mode==='demo'?'Demo':'Real-time';
+ const row=el('article',done?'receipt':'ticket'), head=el('div','line');
+ const bay=v.bay_number?'Bay '+String(v.bay_number).padStart(2,'0'):'Bay pending';
+ head.append(el('span','plate',v.vehicle_id+' · '+bay));
+ const phase=due?'Payment due':authorized?'Exit authorized':v.bay_number?'Parked':'Entering';
+ if(done)head.append(el('strong','',amount));
+ else head.append(el('span','pill '+(due?'due':!v.bay_number?'waiting':''),phase));
+ row.append(head);
+ const facts=el('div','facts');
+ const stamp=(label,date)=>{
+   if(!date)return;
+   const [day,clock]=date.split(' ');
+   const cell=fact(label,clock||date);
+   if(clock)cell.append(el('span','stamp',day));
+   facts.append(cell);
+ };
+ stamp('Entry',v.entry_time);
+ if(done)stamp('Exit',v.exit_time);
+ else if(billed)stamp('Billing stopped',v.billing_time);
+ else facts.append(fact('Billing',mode));
+ row.append(facts);
+ const status=free?'Free':v.payment_status==='PAID'?'Paid':'Unpaid';
+ const duration=mode+' billing'+(v.duration?' · '+v.duration:'');
+ if(done){
+   row.append(el('p','sub','Completed · '+status+' · '+duration));
+   return row;
+ }
+ if(billed){
+   const cost=el('div','charge');
+   cost.append(el('span','stamp',due?'Fee due':status),el('strong','',amount),el('span','sub',duration));
+   row.append(cost);
+ }
+ if(due){
+   const btn=el('button','pay','Pay now (demo)');
+   btn.onclick=()=>update(v.session_id);
+   row.append(btn);
+ }
+ const message=due?'Simulated payment only. No money will be taken.':
+   authorized?'Wait for the barrier to open fully before leaving.':
+   !v.bay_number?'Your bay will appear once parking is confirmed.':'Your fee will appear after the exit scan.';
+ row.append(el('div','sub',message));
+ return row;
+}
+let busy=false,previous='',paidId=null;
 async function update(sid){
  if(busy)return;
  busy=true;
+ const buttons=current.querySelectorAll('button');
+ if(sid)buttons.forEach(b=>b.disabled=true);
  try{
  const res=await fetch(sid?'/api/drivers/pay':'/api/drivers/visits',sid?{method:'POST',headers:{'X-CSRF-Token':{{csrf|tojson}}},body:new URLSearchParams({session_id:sid})}:{cache:'no-store'});
  if(res.status===401){location.replace('/drivers');return}
  const data=await res.json();
  if(!res.ok)throw Error(data.error||'Unable to refresh.');
- if(sid){notice.textContent='Payment confirmed.';return}
+ if(sid){paidId=sid;previous='';return}
+ live.textContent='● Live';live.className='';
  const key=JSON.stringify(data);
  if(key===previous)return;
+ const active=data.visits.filter(v=>v.session_status!=='COMPLETED');
+ const history=data.visits.filter(v=>v.session_status==='COMPLETED');
+ if(!active.some(v=>v.session_id===paidId && v.session_status==='EXIT_AUTHORIZED'))paidId=null;
+ notice.className=paidId?'success':'';
+ notice.textContent=paidId?'Payment confirmed.':'';
+ current.replaceChildren(...active.map(ticket));
+ past.replaceChildren(...history.map(ticket));
+ if(!active.length)current.append(el('p','empty',history.length?'No open visits. Thank you for parking with us!':'No open visits. Your visit will appear after entry.'));
+ if(!history.length)past.append(el('p','empty','Completed visits will appear here.'));
  previous=key;
- current.replaceChildren();past.replaceChildren();
- for(const v of data.visits){
- const row=document.createElement('article'), desc=document.createElement('div'), title=document.createElement('b');
- title.textContent=v.vehicle_id+' · '+(v.bay_number?'Bay '+v.bay_number:'Bay pending');
- desc.append(title);
- for(const line of [v.session_status.replaceAll('_',' '),'Entry '+v.entry_time,v.exit_time&&'Exit '+v.exit_time,v.duration&&'Billed '+v.duration,v.billing_time&&v.parking_fee!=null&&'RM '+Number(v.parking_fee).toFixed(2)+' · '+v.payment_status]){
- if(line)desc.append(document.createElement('br'),line)}
- row.append(desc);
- if(v.session_status==='PAYMENT_PENDING'){
- const btn=document.createElement('button');btn.textContent='Pay now (demo)';
- btn.onclick=()=>update(v.session_id);row.append(btn)}
- (v.session_status==='COMPLETED'?past:current).append(row);
+ }catch(e){
+ live.textContent='Retrying';live.className='wait';notice.className='';
+ notice.textContent=e.message;
+ if(!sid){previous='';current.textContent='Checking your visit…';past.replaceChildren()}
+ }finally{
+ busy=false;
+ if(sid){buttons.forEach(b=>b.disabled=false);update()}
  }
- if(!current.childElementCount)current.textContent='No open visits.';
- if(!past.childElementCount)past.textContent='No completed visits yet.';
- }catch(e){notice.textContent=e.message;previous='';current.textContent='Refreshing…';past.replaceChildren()}
- finally{busy=false;if(sid)update()}
 }
 update();setInterval(()=>update(),3000);
 window.onpageshow=e=>{if(e.persisted)location.reload()};
