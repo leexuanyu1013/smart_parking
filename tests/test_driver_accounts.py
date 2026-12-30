@@ -108,3 +108,22 @@ class Accounts(IsolatedParking, unittest.TestCase):
         device.entry()
         self.assertEqual(self.visits()[0]["vehicle_id"], "CAR001")
         self.assertIsNone(self.visits()[0]["bay_number"])
+
+    def test_registration_password_limits(self):
+        for size, expected in [(3, 400), (4, 303), (20, 303), (21, 400)]:
+            with self.subTest(size=size):
+                name = f"user{size}"
+                password = "a" * size
+                self.assertEqual(self.auth(password=password, name=name).status_code, expected)
+                if expected == 303:
+                    self.post(self.driver, "/drivers/logout")
+                    self.assertEqual(self.auth("login", password, name=name).status_code, 303)
+
+    def test_legacy_long_password_login(self):
+        from werkzeug.security import generate_password_hash
+        password = "x" * 128
+        with closing(p.get_conn()) as db, db:
+            db.execute("UPDATE drivers SET password_hash=? WHERE username='alice'",
+                       (generate_password_hash(password),))
+        self.post(self.driver, "/drivers/logout")
+        self.assertEqual(self.auth("login", password).status_code, 303)
