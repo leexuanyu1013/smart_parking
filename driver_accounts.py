@@ -59,8 +59,11 @@ def install(p):
         name = request.form.get("username", "").strip().lower()
         password = request.form.get("password", "")
         action = request.form.get("action")
-        if action not in ("register", "login") or not re.fullmatch(r"[a-z0-9_]{3,24}", name) or not 12 <= len(password) <= 128:
-            return page(error="Use 3–24 letters, digits or underscores and a 12–128 character password."), 400
+        if action not in ("register", "login") or not re.fullmatch(r"[a-z0-9_]{3,24}", name) or not 4 <= len(password) <= 128:
+            return page(error="Use 3–24 letters, digits or underscores and a password of at least 4 characters."), 400
+        # Existing passwords up to 128 characters remain valid for sign-in.
+        if action == "register" and len(password) > 20:
+            return page(error="New passwords must be 4–20 characters."), 400
         with closing(p.get_conn()) as db:
             row = db.execute("SELECT * FROM drivers WHERE username=?", (name,)).fetchone()
             if row and row["blocked_until"] > time.time():
@@ -261,6 +264,6 @@ window.onpageshow=e=>{if(e.persisted)location.reload()};
 <p>Link a vehicle once to see future visits and pay at the exit. Guests can still use a private PIN.</p>
 <form method="post" action="/drivers/auth">{{token}}
 <label>Username · 3–24 letters, digits or underscores<input required name="username" autocomplete="username" pattern="[A-Za-z0-9_]{3,24}"></label>
-<label>Password · 12–128 characters<input required type="password" name="password" minlength="12" maxlength="128" autocomplete="current-password"></label>
+<label>Password · 4–20 characters for new accounts<input required type="password" name="password" minlength="4" autocomplete="current-password"></label>
 <button name="action" value="login">Sign in</button> <button class="alt" name="action" value="register">Register</button>
 </form></section>{% endif %}</html>"""
