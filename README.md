@@ -387,3 +387,13 @@ The Wi-Fi server sends a separate signed display status with each sensor respons
 In Quick Demo or a signed-in driver account, Current visits shows the bay, entry time and billing mode. After the exit scan, check the billing cutoff and amount before confirming simulated payment. Exit authorized means permission has been granted. Wait until the barrier is fully open. Once the vehicle clears the exit, Recent history shows a receipt with the physical exit time and billed duration. Demo billing accelerates the billed duration.
 
 If Live changes to Retrying, check connectivity and the dashboard before retrying payment. The portal checks for updates every three seconds. The guest PIN workflow and hardware protocol are unchanged.
+
+### Phase 7B.3 · AI demonstration readiness
+
+Open the admin dashboard above **AI Forecast Demo**. Check both **Model** and **Occupancy history**. A ready model can make a forecast while history warms up. Ready history alone does not guarantee a loaded model or an accurate forecast.
+
+- The source label distinguishes Simulation, USB and Wi-Fi and identifies Quick Demo. The dashboard reads the active database only. USB and Wi-Fi share hardware history. Existing observations survive restarts under the existing seven-day retention rule.
+- **Recent samples** counts observations over the last 30 minutes 30 seconds. **Time to full history** counts down in real time to the first usable 30-minute comparison, normally 29 minutes 30 seconds from the first sample. The forecast accepts a sample within 30 seconds of the target. Gaps may cause the display to move back to an earlier stage.
+- **Warming up** uses neutral change. **Estimated** uses at least 20 minutes of observations. **Ready** means the target window contains a sample. The next forecast uses the history available when it runs.
+- **Waiting for sensors** means hardware data is missing or stale. **Sampling paused** means the latest in-window sample is over 45 seconds old. Check server output and ESP32 sync. No observations are inserted by the readiness panel.
+- **Pending forecasts** counts unresolved 30-minute predictions for this source. Check the AI Prediction Log below for matched and missing results. The separate 30-second replay and accelerated billing do not advance live history.
