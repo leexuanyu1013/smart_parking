@@ -397,3 +397,31 @@ Open the admin dashboard above **AI Forecast Demo**. Check both **Model** and **
 - **Warming up** uses neutral change. **Estimated** uses at least 20 minutes of observations. **Ready** means the target window contains a sample. The next forecast uses the history available when it runs.
 - **Waiting for sensors** means hardware data is missing or stale. **Sampling paused** means the latest in-window sample is over 45 seconds old. Check server output and ESP32 sync. No observations are inserted by the readiness panel.
 - **Pending forecasts** counts unresolved 30-minute predictions for this source. Check the AI Prediction Log below for matched and missing results. The separate 30-second replay and accelerated billing do not advance live history.
+
+## Phase 8A and 8B · Opt-in Web Push
+
+Stop the launcher, back up your local SQLite files and install the dependencies in the existing virtual environment. Run these commands from the project folder.
+
+```powershell
+.\venv\Scripts\python.exe -m pip install -r .\requirements.txt -r .\requirements-panel.txt
+.\venv\Scripts\python.exe -m pip check
+.\venv\Scripts\python.exe -m unittest discover -s tests -v
+.\launch.cmd
+```
+
+### Phone setup
+
+1. Use Simulation and Quick Demo first. Wait for the private HTTPS phone link. The local HTTP laptop link cannot enable alerts. Use a separate browser for admin or scanning.
+2. **iPhone or iPad with iOS/iPadOS 16.4 or later** — open the private link in Safari. Use Share → Add to Home Screen, enable Open as Web App if offered, and launch the icon. If asked, paste the current private phone link from the control panel on that same trusted domain. The app manifest contains no invitation. See [WebKit's setup notes](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/).
+3. **Android** — open the private link in Chrome outside incognito mode. Check that Android permits notifications for the browser.
+4. Select CAR001, sign into a registered driver account, or unlock a valid guest pass. In Parking alerts choose **Enable alerts** and allow notifications. Wait for the test alert. Permission alone does not subscribe a driver. If blocked, restore permission in system or site settings.
+5. Lock the phone. On the laptop simulate CAR001 entering with a bay, then scan the exit with a nonzero fee. Check for a payment reminder. Open the portal to confirm simulated payment. Complete the exit and check for a final alert. For a guest, start the visit before unlocking and enabling alerts.
+6. Use **Turn off alerts** to stop them. Re-enable after a fresh launch, sign-in or car switch. Only the latest subscription for that account or guest pass receives alerts. If the tunnel domain changes, open the new link and reinstall the Home Screen app from that domain.
+
+### Event and privacy rules
+
+- Events cover entry, parking or a bay change, fee due, paid or free exit authorization, completed visits, cancellations and checkout resets. An entry with an assigned bay sends one parking alert. Alerts begin after opt-in. The server skips outdated events, so a rapid demo may combine steps from the driver's perspective.
+- Lock-screen messages omit plates, PINs, fees, pairing codes and invitation links. A notification click only opens a portal. Verify the current visit and physical barrier before moving. Alerts never pay or control the hardware. The driver portal remains usable without notifications.
+- Queue records are created in the SQLite parking transaction. Delivery uses a separate worker and encrypted Web Push via the browser's service. Internet access is required. Delivery is best effort. The server retries temporary failures twice, drops stale events and removes expired endpoints. A push service accepting a message does not prove the device displayed it. Check Focus, notification settings and network access.
+- Sign-out, replacing a PIN, locking a pass, switching Quick Demo cars and launching a new server retire the corresponding subscriptions. Alerts already accepted by an external push service may still arrive. A guest pass covers a single visit. Use trusted phones only.
+- The first alerts setup creates a private local `parking_vapid.pem` automatically. Keep it and local databases private. Do not share or commit them. The optional `PARKING_PUSH_CONTACT` setting accepts an operator contact such as a valid mailto URI. The default uses the HTTPS site origin. No Blynk, paid domain or separate app-store account is needed.
