@@ -381,3 +381,9 @@ Without timely opening feedback, after a new IR1 cycle during a pending entry, o
 ## Phase 7D · Two gate LCDs
 
 The Wi-Fi server sends a separate signed display status with each sensor response. Use the matching ESP32 sketch and the STM32/Nios source update supplied with this phase. See [Phase 7D wiring, protocol and bench checks](PHASE7D.md). The physical displays never show a driver PIN or QR prompt. The LCD code does not change payment rules or grant gate authorization.
+
+### Phase 7B.2 · Driver account view
+
+In Quick Demo or a signed-in driver account, Current visits shows the bay, entry time and billing mode. After the exit scan, check the billing cutoff and amount before confirming simulated payment. Exit authorized means permission has been granted. Wait until the barrier is fully open. Once the vehicle clears the exit, Recent history shows a receipt with the physical exit time and billed duration. Demo billing accelerates the billed duration.
+
+If Live changes to Retrying, check connectivity and the dashboard before retrying payment. The portal checks for updates every three seconds. The guest PIN workflow and hardware protocol are unchanged.
