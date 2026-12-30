@@ -1,3 +1,5 @@
+import sys
+import driver_accounts
 import math
 import wifi_bridge
 import os
@@ -313,6 +315,7 @@ def init_db():
             )
         """)
 
+        driver_accounts.initialize(conn)
         conn.execute("""CREATE TABLE IF NOT EXISTS admin_recovery_log (
             id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, vehicle TEXT NOT NULL,
             happened_at TEXT NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL,
@@ -633,7 +636,7 @@ def get_sessions():
     conn = get_conn()
     try:
         rows = conn.execute(
-            """SELECT * FROM parking_sessions
+            """SELECT *, EXISTS(SELECT 1 FROM driver_visits v WHERE v.session_id=parking_sessions.session_id) AS registered FROM parking_sessions
                WHERE session_id IN (
                    SELECT session_id FROM (
                        SELECT session_id FROM parking_sessions
@@ -1024,7 +1027,7 @@ def invalidate_sensors():
 @app.before_request
 def guard_hardware():
     if USE_SERIAL and request.method == "POST":
-        if request.endpoint in {"confirm_pay", "api_driver_payment",
+        if request.endpoint in {"confirm_pay", "api_driver_payment", "member_payment",
                                 "resend_exit_cmd_route", "assign_pending_bay", "manual_complete_exit"}:
             if serial_status() != "Synced":
                 return jsonify(error="Waiting for fresh hardware readings."), 503
@@ -1361,6 +1364,7 @@ def session_details(sid):
         row = conn.execute("SELECT * FROM parking_sessions WHERE session_id=?", (sid,)).fetchone()
         if not row:
             return jsonify(error="Session not found."), 404
+        registered = bool(conn.execute("SELECT 1 FROM driver_visits WHERE session_id=?", (sid,)).fetchone())
         history = [dict(r) for r in conn.execute(
             "SELECT * FROM admin_recovery_log WHERE session_id=? ORDER BY id DESC", (sid,))]
         version = recovery_revision(conn, row)
@@ -1378,7 +1382,7 @@ def session_details(sid):
     fields = ("session_id", "vehicle_id", "session_status", "payment_status", "bay_number",
               "entry_time", "billing_time", "payment_time", "exit_time", "cancelled_at",
               "parking_fee", "billing_mode")
-    return jsonify(row={k: row[k] for k in fields}, history=history, version=version,
+    return jsonify(registered=registered, row={k: row[k] for k in fields}, history=history, version=version,
                    choices=choices, hardware=USE_SERIAL, ready=ready, reasons=CANCEL_REASONS)
 
 
@@ -1638,7 +1642,7 @@ def prepare_exit(vehicle_id: str) -> bool:
         refresh_ai_async()
     return prepared
 
-def complete_payment(source="Flask Admin", expected_session_id=None, *, driver_version=None) -> bool:
+def complete_payment(source="Flask Admin", expected_session_id=None, *, driver_version=None, member_token=None) -> bool:
     paid = False
     vid = ""
     with exit_checkout_lock:
@@ -1668,8 +1672,13 @@ def complete_payment(source="Flask Admin", expected_session_id=None, *, driver_v
                          AND payment_status='UNPAID'
                          AND (? IS NULL OR EXISTS (
                              SELECT 1 FROM driver_passes WHERE session_id=? AND version=?
-                             AND verifier IS NOT NULL))""",
-                    (payment_str, sid, driver_version, sid, driver_version),
+                             AND verifier IS NOT NULL))
+                         AND (? IS NULL OR EXISTS (
+                             SELECT 1 FROM driver_visits v JOIN vehicle_links l ON l.id=v.link_id
+                             JOIN drivers d ON d.id=l.driver_id
+                             WHERE v.session_id=? AND l.revoked_at IS NULL
+                             AND d.login_token=? AND d.expires>?))""",
+                    (payment_str, sid, driver_version, sid, driver_version, member_token, sid, member_token, time.time()),
                 )
                 if cur.rowcount != 1:
                     conn.rollback()
@@ -2668,6 +2677,7 @@ HTML = """
       </div>
       <div class="top-actions">
         {% if wifi %}<a class="btn-nav" href="/scan">Gate Camera</a>{% endif %}
+        <a class="btn-nav" href="/admin/drivers">Vehicle links</a>
         <a class="btn-nav" href="/">Driver Portal</a>
         <form method="post" action="/admin/logout">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -2960,7 +2970,7 @@ HTML = """
             {% for r in rows %}
             <tr>
               <td>{{ r.session_id }}</td><td><b>{{ r.vehicle_id }}</b>
-              {% if r.session_status in ["ACTIVE","PAYMENT_PENDING","EXIT_AUTHORIZED"] %}
+              {% if r.registered %} · Account{% elif r.session_status in ["ACTIVE","PAYMENT_PENDING","EXIT_AUTHORIZED"] %}
               <button type="button" class="btn btn-secondary" data-pass="{{ r.session_id }}" data-vehicle="{{ r.vehicle_id }}">Driver PIN</button>
               {% endif %}</td>
               <td>{{ r.bay_number if r.bay_number is not none else 'Pending' }}</td>
@@ -3174,7 +3184,7 @@ HTML = """
           return select;
         }
         const open = ["ACTIVE","PAYMENT_PENDING","EXIT_AUTHORIZED"].includes(r.session_status);
-        if (open) {
+        if (open && !data.registered) {
           const ticket = panelItem(controls,"button","Driver PIN","btn btn-secondary");
           ticket.onclick = () => {
             manager.close();
@@ -3920,7 +3930,7 @@ HTML = """
         const dur = r.session_status === "ACTIVE" ? '<span class="live-dur" data-billing="' + esc(r.billing_mode) + '" data-entry-ms="' + Number(r.entry_ms || 0) + '">calculating...</span>' : esc(r.duration_display || "-");
         const stCls = "badge st-" + String(r.session_status || "").replace(/[^A-Z0-9_]/g, "");
         return "<tr><td>" + esc(r.session_id) + "</td><td><b>" + esc(r.vehicle_id) + "</b>" +
-          (["ACTIVE","PAYMENT_PENDING","EXIT_AUTHORIZED"].includes(r.session_status)
+          (r.registered ? " · Account" : ["ACTIVE","PAYMENT_PENDING","EXIT_AUTHORIZED"].includes(r.session_status)
             ? ' <button type="button" class="btn btn-secondary" data-pass="' + Number(r.session_id) + '" data-vehicle="' + esc(r.vehicle_id) + '">Driver PIN</button>' : "") +
           "</td><td>" + esc(bayTxt) + "</td><td>" + esc(r.entry_time) + "</td><td>" + esc(r.billing_time || "-") + "</td><td>" + esc(r.payment_time || "-") + "</td><td>" + esc(r.exit_time || "-") + "</td><td>" + esc(r.cancelled_at || "-") + "</td><td>" + dur + "<br><small>" + (r.billing_mode === "demo" ? "Demo" : "Real-Time") + "</small></td><td>" + fmt(r.parking_fee, 2) + "</td><td>" + (r.parking_fee === 0 && r.payment_status === "PAID" ? "FREE" : esc(r.payment_status)) + '</td><td><span class="' + stCls + '">' + esc(r.session_status) + '</span></td><td><button class="btn btn-secondary" type="button" data-manage="' + Number(r.session_id) + '">' + (["ACTIVE","PAYMENT_PENDING","EXIT_AUTHORIZED"].includes(r.session_status) ? "Manage" : "View") + "</button></td></tr>";
       }).join("");
@@ -6546,14 +6556,15 @@ MY_PARKING_HTML = """
   <main class="wrap wrap-narrow">
     <div class="page-head anim-in delay-1">
       <h2>My Parking <span>Pass</span></h2>
-      <p>Enter your vehicle ID and the six-digit PIN issued by the administrator.</p>
+      <p><a style="color:#ffca28;font-weight:bold" href="/drivers">Sign in or register a driver account →</a></p>
+      <p>Guests can enter their vehicle ID and the six-digit PIN issued privately by the administrator.</p>
       <p class="muted" style="margin-top:6px;">The gate camera prepares the exit checkout separately. Pay Now appears here only after your session changes to PAYMENT_PENDING.</p>
       <div class="hazard-line" aria-hidden="true"></div>
     </div>
 
     <section class="card anim-in delay-2">
       <div class="card-head">
-        <h3>Find Session</h3>
+        <h3>Guest access</h3>
         <span id="poll-pill" class="pill pill-live" hidden><span class="pill-dot"></span>Live (3s)</span>
       </div>
       <form id="lookup-form">
@@ -6917,6 +6928,8 @@ def driver_scan_page():
         return redirect(url_for("admin_login"))
     return render_cached_template("scan_page", SCAN_HTML, csrf_token=csrf_token_value())
 
+driver_accounts.install(sys.modules[__name__])
+
 @app.route("/my-parking", methods=["GET"])
 def my_parking_page():
     grant = _driver_grant()
@@ -7005,10 +7018,11 @@ def issue_driver_pass(sid, action):
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("""SELECT p.vehicle_id, d.version, d.verifier
             FROM parking_sessions p LEFT JOIN driver_passes d USING(session_id)
-            WHERE p.session_id=? AND p.session_status IN (?, ?, ?)""",
+            WHERE p.session_id=? AND p.session_status IN (?, ?, ?)
+              AND NOT EXISTS (SELECT 1 FROM driver_visits WHERE session_id=p.session_id)""",
             (sid, *OPEN_STATES)).fetchone()
         if not row:
-            return jsonify(error="This session is no longer open."), 409
+            return jsonify(error="PIN unavailable for registered or closed visits."), 409
         if action == "reveal" and row["verifier"]:
             return jsonify(error="Already issued. Use Replace PIN if lost."), 409
         version = row["version"] or secrets.token_hex(24)
