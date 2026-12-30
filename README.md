@@ -114,9 +114,21 @@ flowchart TD
     Auth -->|Vehicle cleared exit| Complete["COMPLETED · bay released"]
 ```
 
+### Phase 7B · Driver accounts and guests
+
+Stop the launcher and back up each SQLite database before upgrading. First startup adds drivers, vehicle_links and driver_visits plus an entry trigger. Existing visits remain guest visits. Simulation and hardware have independent account lists. Use a private demo network and test credentials. This prototype has no password recovery or real payment processing.
+
+1. Before entry, open **My Parking → Sign in or register a driver account** on the driver's phone. Register a username and a unique password of 12–128 characters. A login lasts up to eight hours and replaces the previous login. Five wrong passwords block login for five minutes.
+2. Choose CAR001–CAR004 and select **Get pairing code**. Show the username, code and proof of vehicle ownership privately to the administrator. The code expires after ten minutes. Keep the driver signed in.
+3. On a separate admin browser, open **Vehicle links**. Check the driver and vehicle in person, enter the details and approve. Refresh the driver page. An open visit blocks linking and unlinking. Unlink the previous driver before handing a vehicle to another driver.
+4. Enter normally. The server attaches the new visit automatically. After exit scanning, check the amount and choose **Pay now (demo)** if payment is due. A free exit skips payment. Completed visits stay with their original account even after unlinking. The page lists up to 54 recent visits including open visits. Sign out on shared devices.
+5. For a guest demonstration choose an unlinked car and follow the steps below. The vehicle QR identifies the car only. Never display a PIN or pairing code on a public LCD.
+
+### Guest demonstration
+
 1. **Choose the billing mode before entry.** Use Demo to show payment quickly. Use Real-Time for a short free stay.
 2. **Enter in simulation.** Scan `CAR001` at entry. In the admin dashboard, select a free bay and choose **Assign Bay**. Alternatively, use **Simulate Entry** with a vehicle and bay to create an assigned session in one step. Avoid doing both for the same car.
-3. **Issue a pass.** Find the open row in the parking sessions table. Choose **Driver PIN → Reveal once** and give the PIN privately to the driver. In **My Parking**, enter the ID and PIN.
+3. **Guest visits only.** Find the open row in the parking sessions table. Choose **Driver PIN → Reveal once** and give the PIN privately to the driver. In **My Parking**, enter the ID and PIN.
 4. **Check out.** Scan the same vehicle at exit or choose **Simulate Exit Scan**. A vehicle awaiting bay assignment cannot check out. A positive balance requires **Pay Now** or an authorized backup confirmation. A zero balance skips payment.
 5. **Clear the exit.** Confirm that the bay remains occupied while the session is `EXIT_AUTHORIZED`. In simulation, select **Vehicle Cleared Exit (Complete Session)**. Check for `COMPLETED`, a free bay and a locked driver pass.
 
